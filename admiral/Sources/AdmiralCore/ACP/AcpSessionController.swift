@@ -56,7 +56,8 @@ public final class AcpSessionController: SessionDriver {
         var requestResolved: () -> Void
         /// `queued` changed.
         var queueChanged: ([String]) -> Void
-        var update: (AcpUpdate) -> Void
+        /// An agent update; `replayed` for one a `session/load` replays (history, not news).
+        var update: (_ event: AcpUpdate, _ replayed: Bool) -> Void
         /// The agent's config options changed: fired right after `sessionStarted`, after every
         /// `setConfigOption`, and on `config_option_update` / `current_mode_update`.
         var configOptionsChanged: ([AcpConfigOption]) -> Void
@@ -74,7 +75,7 @@ public final class AcpSessionController: SessionDriver {
             question: @escaping ([AskQuestion]) -> Void = { _ in },
             requestResolved: @escaping () -> Void = {},
             queueChanged: @escaping ([String]) -> Void = { _ in },
-            update: @escaping (AcpUpdate) -> Void = { _ in },
+            update: @escaping (AcpUpdate, Bool) -> Void = { _, _ in },
             configOptionsChanged: @escaping ([AcpConfigOption]) -> Void = { _ in },
             log: @escaping (String) -> Void = { _ in }
         ) {
@@ -421,13 +422,27 @@ public final class AcpSessionController: SessionDriver {
         Task { try? await connection.notify("session/cancel", params: AcpClient.sessionParams(sessionID: sid)) }
     }
 
-    /// The chat card's answers become the oldest open elicitation's `accept` content.
+    /// The chat card's answers become the oldest open elicitation's `accept` content; with none open
+    /// (the bridge's question mirror) they are sent as the next prompt.
     public func answer(questions: [AskQuestion], answers: [String]) -> Bool {
-        guard !heldElicitations.isEmpty else { return false }
+        // The bridge's AskUserQuestion mirror holds no elicitation: its answers are the next prompt.
+        guard !heldElicitations.isEmpty else {
+            return accept(AskAnswer.text(questions: questions, answers: answers))
+        }
         let held = heldElicitations.removeFirst()
         held.reply.resume(returning: .object([
             "action": .string("accept"), "content": held.form.content(answers: answers),
         ]))
+        resolved()
+        return true
+    }
+
+    /// The question overlay's Cancel: the oldest open elicitation is answered `cancel` (the user
+    /// dismissed it), then the next request, if any, is surfaced. False when none is open.
+    public func cancelQuestion() -> Bool {
+        guard !heldElicitations.isEmpty else { return false }
+        let held = heldElicitations.removeFirst()
+        held.reply.resume(returning: Self.cancelledReply("elicitation/create"))
         resolved()
         return true
     }
@@ -549,7 +564,7 @@ public final class AcpSessionController: SessionDriver {
         // same file) unless it was lost, and its tool calls / compactions are not new events.
         if replaying {
             if replayIntoMirror { mirror.apply(update) }
-            events.update(update)
+            events.update(update, true)
             return
         }
         mirror.apply(update)
@@ -565,7 +580,7 @@ public final class AcpSessionController: SessionDriver {
             events.configOptionsChanged(configOptions)
         default: break
         }
-        events.update(update)
+        events.update(update, false)
         guard let hooks else { return }
         switch update {
         case .toolCall, .toolCallUpdate: Task { await hooks.onToolCall(update) }

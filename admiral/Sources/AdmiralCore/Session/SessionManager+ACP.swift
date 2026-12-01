@@ -118,6 +118,11 @@ extension SessionManager {
                 self?.applyStatus(status, to: id)
                 // Idle (any way a turn ends, errors included) or dead: nothing of the turn still runs.
                 if status != .busy { self?.acpClearLiveOutput(id) }
+                // Dead: nothing it started runs. Idle (a cancel included): a foreground call that
+                // never completed never will.
+                if status == .shell { self?.acpResetBackground(id) } else if status != .busy {
+                    self?.acpAbortBackground(id)
+                }
             },
             phase: { [weak self] phase in
                 self?.acpPhaseChanged(
@@ -134,7 +139,7 @@ extension SessionManager {
             question: { [weak self] questions in self?.acpNeedsUser(id, .question(questions)) },
             requestResolved: { [weak self] in self?.acpRequestsResolved(id) },
             queueChanged: { [weak self] queued in self?.update(id) { $0.acpQueued = queued } },
-            update: { [weak self] event in self?.acpUpdate(id, event) },
+            update: { [weak self] event, replayed in self?.acpUpdate(id, event, replayed: replayed) },
             configOptionsChanged: { [weak self] options in self?.update(id) { $0.acpConfigOptions = options } },
             log: { AcpLog.append($0, to: logURL) })
     }
@@ -146,9 +151,13 @@ extension SessionManager {
     /// by one flush per `acpLiveFlushScheduler` window, so a chatty command costs at most five
     /// publishes a second. That includes the bare `tool_call_update` each chunk rides on, which
     /// carries nothing else.
-    func acpUpdate(_ id: UUID, _ event: AcpUpdate) {
+    func acpUpdate(_ id: UUID, _ event: AcpUpdate, replayed: Bool = false) {
+        // A `session/load` replay is history: whatever it launched ended long ago, so it makes no row.
+        if !replayed { acpTrackBackground(id, event) }
         let closed: String?
         switch event {
+        case .claudeTool:
+            return    // what a call is: nothing on the tab changes for it
         case let .terminalOutput(call, data):
             guard acpLiveClosed[id]?.contains(call) != true else { return }
             acpLivePending[id, default: [:]][call, default: ""] += data
@@ -277,6 +286,7 @@ extension SessionManager {
     /// environment, and — unless scratch — write the restore record, keeping the tab list's
     /// order (the upsert appends).
     private func acpSessionStarted(_ id: UUID, _ acpSessionID: String, capabilities: AcpCapabilities) {
+        acpResetBackground(id)
         update(id) {
             $0.acpSessionID = acpSessionID
             $0.connectError = nil
@@ -308,12 +318,14 @@ extension SessionManager {
         case .connecting, .ready:
             return
         case let .failed(message):
+            acpResetBackground(id)
             AcpLog.append("acp: session failed: \(message)", to: logURL)
             state = "failed"
             reason = message
             controller?.terminate()
             applyStatus(.shell, to: id)
         case .ended:
+            acpResetBackground(id)
             guard sessions.first(where: { $0.id == id })?.connectError == nil else { return }
             AcpLog.append("acp: agent connection closed", to: logURL)
             state = "ended"

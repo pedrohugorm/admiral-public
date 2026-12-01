@@ -344,7 +344,6 @@ final class SessionManagerAcpTests: XCTestCase {
     func testSendAndAnswerReportTheDriversResult() async {
         let s = await readyTab()
         XCTAssertTrue(manager.send(s.id, text: "typed"))
-        XCTAssertFalse(manager.answerAsk(s.id, questions: [], answers: []), "no open question")
         XCTAssertFalse(manager.allowPermission(s.id), "no open permission")
         XCTAssertFalse(manager.send(UUID(), text: "nowhere"))
     }
@@ -948,6 +947,63 @@ final class SessionManagerAcpTests: XCTestCase {
         await until("card closed") { ChatHistory.live(base: base, session: sid, transcriptPath: nil).openAsk == nil }
     }
 
+    /// The bridge's AskUserQuestion mirror writes a card but holds no elicitation: the answers
+    /// must go to the agent as the next prompt, exactly as a PTY tab types them.
+    func testBridgeAskAnswerWithNoElicitationIsSentAsAPrompt() async throws {
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        let questions = [AskQuestion(question: "Which database?", header: "DB", options: [])]
+        XCTAssertTrue(manager.answerAsk(s.id, questions: questions, answers: ["pg"]))
+        await until("prompt") { agent.prompts().count == 1 }
+        XCTAssertEqual(agent.prompts().count, 1)
+        XCTAssertTrue(
+            agent.prompts()[0].hasSuffix(AskAnswer.text(questions: questions, answers: ["pg"])), agent.prompts()[0])
+    }
+
+    private func noteForm(_ title: String) -> JSONValue {
+        .object(["sessionId": .string("s1"), "mode": .string("form"), "message": .string(title),
+                 "requestedSchema": .object(["type": .string("object"), "properties": .object([
+                     "note": .object(["type": .string("string"), "title": .string(title)]),
+                 ])])])
+    }
+
+    /// Answering surfaces the agent's next question at once; the answers must land on the card
+    /// they answer, never close the next one.
+    func testAnsweringOneElicitationLeavesTheNextOpen() async throws {
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        XCTAssertTrue(manager.send(s.id, text: "go"))
+        await until("prompt sent") { agent.heldPrompts == 1 }
+        agent.ask(id: "e1", method: "elicitation/create", params: noteForm("First"))
+        agent.ask(id: "e2", method: "elicitation/create", params: noteForm("Second"))
+        let sid = try XCTUnwrap(s.claudeSessionID)
+        func live() -> ChatTranscript { ChatHistory.live(base: base, session: sid, transcriptPath: nil) }
+        await until("first card") { live().openAsk?.questions.first?.header == "First" }
+        let first = try XCTUnwrap(live().openAsk?.questions)
+        XCTAssertTrue(manager.answerAsk(s.id, questions: first, answers: ["a note"]))
+        await until("second card") { live().openAsk?.questions.first?.header == "Second" }
+        let asks = live().items.compactMap { item -> String? in
+            guard case let .ask(_, q, _, open, answers) = item else { return nil }
+            return "\(q.first?.header ?? ""):\(open):\(answers ?? [])"
+        }
+        XCTAssertEqual(asks, ["First:false:[\"a note\"]", "Second:true:[]"])
+    }
+
+    func testCancelAskRepliesCancelAndClosesTheCard() async throws {
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        XCTAssertTrue(manager.send(s.id, text: "go"))
+        await until("prompt sent") { agent.heldPrompts == 1 }
+        agent.ask(id: "e1", method: "elicitation/create", params: noteForm("First"))
+        let sid = try XCTUnwrap(s.claudeSessionID)
+        await until("card") { ChatHistory.live(base: base, session: sid, transcriptPath: nil).openAsk != nil }
+        manager.cancelAsk(s.id)
+        await until("replied") { agent.reply(to: "e1") != nil }
+        XCTAssertEqual(agent.reply(to: "e1")?["result"]?["action"]?.stringValue, "cancel")
+        await until("closed") { ChatHistory.live(base: base, session: sid, transcriptPath: nil).openAsk == nil }
+        XCTAssertEqual(agent.prompts().count, 1, "nothing typed")
+    }
+
     func testQueuedInputShowsOnTheTab() async {
         let agent = ScriptedAgent()
         let s = await readyTab(agent)
@@ -1051,5 +1107,157 @@ final class SessionManagerAcpTests: XCTestCase {
         manager.update(source.id) { $0.acpCapabilities?.negotiated.fork = false }
         manager.fork(source.id)
         XCTAssertEqual(manager.sessions.count, 1, "the record says no fork")
+    }
+
+    // MARK: - Background work
+
+    /// An `Agent` call opening (no status) or reaching `status`, as claude-agent-acp sends it.
+    /// Nonisolated: a scripted handler (`session/load`) builds one off the main actor.
+    nonisolated private static func agentCall(_ id: String, status: String? = nil) -> JSONValue {
+        var update: [String: JSONValue] = [
+            "sessionUpdate": .string(status == nil ? "tool_call" : "tool_call_update"), "toolCallId": .string(id),
+            "_meta": .object(["claudeCode": .object(["toolName": .string("Agent")])]),
+        ]
+        if let status { update["status"] = .string(status) } else {
+            update["title"] = .string("Task")
+            update["rawInput"] = .object(["description": .string("Map the API"), "subagent_type": .string("Explore")])
+        }
+        return .object(update)
+    }
+
+    /// A subagent reaches the tab's background work (one publish per flush window), and its
+    /// call's end ends it.
+    func testBackgroundWorkFollowsTheAgentsUpdates() async {
+        var flushes: [@MainActor () -> Void] = []
+        manager.acpLiveFlushScheduler = { flushes.append($0) }
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        agent.notify(update: Self.agentCall("toolu_A"))
+        await until("flush scheduled") { flushes.count == 1 }
+        XCTAssertEqual(session(s.id)?.backgroundWork, [], "nothing published before the flush")
+        flushes.removeFirst()()
+        XCTAssertEqual(session(s.id)?.backgroundWork.map(\.title), ["Map the API"])
+        agent.notify(update: Self.agentCall("toolu_A", status: "completed"))
+        await until("end flush scheduled") { flushes.count == 1 }
+        flushes.removeFirst()()
+        XCTAssertEqual(session(s.id)?.backgroundWork.first?.outcome, .done)
+    }
+
+    /// A load's replay is history: nothing it shows is running once the session has started.
+    func testALoadsReplayLeavesNoRunningWork() async throws {
+        manager.acpLiveFlushScheduler = { work in MainActor.assumeIsolated { work() } }
+        let agent = ScriptedAgent(capabilities: .object(["loadSession": .bool(true)]))
+        agent.on("session/load") { [agent] p in
+            let sid = p["sessionId"]?.stringValue ?? ""
+            // A foreground subagent, an async one, a background command and an ordinary call.
+            agent.notify(update: SessionManagerAcpTests.agentCall("toolu_old"), session: sid)
+            agent.notify(update: .object([
+                "sessionUpdate": .string("tool_call_update"), "toolCallId": .string("toolu_async"),
+                "_meta": .object(["claudeCode": .object([
+                    "toolName": .string("Agent"),
+                    "toolResponse": .object(["status": .string("async_launched"), "agentId": .string("a1")]),
+                ])]),
+            ]), session: sid)
+            agent.notify(update: .object([
+                "sessionUpdate": .string("tool_call"), "toolCallId": .string("toolu_bash"), "title": .string("Bash"),
+                "status": .string("pending"),
+                "rawInput": .object(["command": .string("sleep 99"), "run_in_background": .bool(true)]),
+                "_meta": .object(["claudeCode": .object(["toolName": .string("Bash")])]),
+            ]), session: sid)
+            agent.notify(update: .object([
+                "sessionUpdate": .string("tool_call"), "toolCallId": .string("toolu_read"), "title": .string("Read"),
+                "status": .string("pending"), "rawInput": .object(["file_path": .string("/p/a")]),
+                "_meta": .object(["claudeCode": .object(["toolName": .string("Read")])]),
+            ]), session: sid)
+            return .result(.null)
+        }
+        scripted.append(agent)
+        let record = OpenSessionRecord(cwd: agentCwd, sessionID: UUID().uuidString.lowercased(), callsign: "c",
+                                       acpAgentName: "Sandbox", acpSessionID: "acp-1")
+        let s = manager.restoreACP(record, agent: sandbox, acpSessionID: "acp-1")
+        await until("restored") { session(s.id)?.status == .idle }
+        XCTAssertEqual(session(s.id)?.backgroundWork, [])
+        XCTAssertEqual(manager.acpBackground[s.id]?.items ?? [], [], "the replay never reached the tracker")
+    }
+
+    /// A tab closed while an update was in flight must not get a tracker back.
+    func testALateUpdateForAClosedTabLeavesNoTracker() async {
+        let s = await readyTab(ScriptedAgent())
+        manager.delete(s.id)
+        manager.acpUpdate(s.id, .toolCall(
+            id: "toolu_A", title: "Task", kind: nil, status: nil, rawInput: nil, locations: []))
+        XCTAssertNil(manager.acpBackground[s.id])
+    }
+
+    /// The agent gone: nothing it started still runs.
+    func testADeadAgentLeavesNoRunningWork() async {
+        manager.acpLiveFlushScheduler = { work in MainActor.assumeIsolated { work() } }
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        agent.notify(update: Self.agentCall("toolu_A"))
+        await until("tracked") { session(s.id)?.backgroundWork.count == 1 }
+        agent.fake.finish()
+        await until("cleared") { session(s.id)?.backgroundWork.isEmpty == true }
+    }
+
+    /// An ACP subagent's row opens on its calls, newest first.
+    func testAnACPSubagentsActivityIsItsCalls() async throws {
+        manager.acpLiveFlushScheduler = { work in MainActor.assumeIsolated { work() } }
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        agent.notify(update: Self.agentCall("toolu_A"))
+        for (id, title) in [("c1", "Read a.swift"), ("c2", "Grep TODO")] {
+            agent.notify(update: .object([
+                "sessionUpdate": .string("tool_call"), "toolCallId": .string(id), "title": .string(title),
+                "status": .string("pending"), "rawInput": .object(["x": .string("y")]),
+                "_meta": .object(["claudeCode": .object(["toolName": .string("Read"),
+                                                          "parentToolUseId": .string("toolu_A")])]),
+            ]))
+        }
+        await until("calls counted") { session(s.id)?.backgroundWork.first?.toolUses == 2 }
+        let row = try XCTUnwrap(session(s.id)?.backgroundWork.first)
+        guard case let .calls(entries) = await manager.backgroundActivity(s.id, item: row) else { return XCTFail() }
+        XCTAssertEqual(entries.map(\.id), ["c2", "c1"])
+    }
+
+    /// The turn ending under a running foreground subagent (a cancel) ends its row `stopped`.
+    func testATurnEndingUnderAForegroundSubagentStopsItsRow() async {
+        manager.acpLiveFlushScheduler = { work in MainActor.assumeIsolated { work() } }
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        XCTAssertTrue(manager.send(s.id, text: "go"))
+        await until("prompt sent") { agent.heldPrompts == 1 }
+        agent.notify(update: Self.agentCall("toolu_A"))
+        await until("tracked") { session(s.id)?.backgroundWork.count == 1 }
+        XCTAssertNil(session(s.id)?.backgroundWork.first?.outcome)
+        agent.endPrompt("cancelled")
+        await until("stopped") { session(s.id)?.backgroundWork.first?.outcome == .stopped }
+    }
+
+    /// Dismissing an ACP row drops it from the tracker and records the id.
+    func testDismissingAnACPRowDropsItFromTheTracker() async {
+        manager.acpLiveFlushScheduler = { work in MainActor.assumeIsolated { work() } }
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        agent.notify(update: Self.agentCall("toolu_A"))
+        await until("tracked") { session(s.id)?.backgroundWork.count == 1 }
+        manager.dismissBackgroundItem(s.id, id: "toolu_A")
+        XCTAssertEqual(session(s.id)?.backgroundDismissed, ["toolu_A"])
+        XCTAssertEqual(session(s.id)?.backgroundWork, [])
+        XCTAssertEqual(manager.acpBackground[s.id]?.items, [])
+    }
+
+    /// The tick prunes a lingering ended row, and closing the tab drops the tracker.
+    func testTheTickPrunesAndClosingDropsTheTracker() async {
+        manager.acpLiveFlushScheduler = { work in MainActor.assumeIsolated { work() } }
+        let agent = ScriptedAgent()
+        let s = await readyTab(agent)
+        agent.notify(update: Self.agentCall("toolu_A"))
+        agent.notify(update: Self.agentCall("toolu_A", status: "completed"))
+        await until("ended") { session(s.id)?.backgroundWork.first?.outcome == .done }
+        manager.refreshBackgroundWork(s.id, now: Date().addingTimeInterval(BackgroundWork.linger + 1))
+        XCTAssertEqual(session(s.id)?.backgroundWork, [])
+        manager.delete(s.id)
+        XCTAssertNil(manager.acpBackground[s.id])
     }
 }

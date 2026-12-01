@@ -7,30 +7,41 @@ final class ScheduleToolsTests: XCTestCase {
     private var base: URL!
     private var backend: FakeScheduleBackend!
     private var scheduler: SchedulerService!
+    private var manager: SessionManager!
     private var bridge: BridgeCore!
     private var server: MCPServer!
 
     override func setUp() async throws {
         base = FileManager.default.temporaryDirectory.appendingPathComponent("schedule-tools-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        let manager = SessionManager(host: FakeTerminalHost(), claudeHome: base.appendingPathComponent("claude"),
+        manager = SessionManager(host: FakeTerminalHost(), claudeHome: base.appendingPathComponent("claude"),
                                      executablePath: "/bin/echo", supportDir: base)
         manager.register(AgentSession(callsign: "alice", cwd: "/a", token: "A"), handle: FakeTerminalHost.Handle(pid: 1))
+        let agents = [AcpAgentConfig(name: "Box", launch: AcpCommand(command: "agent-acp"), cwd: "/work",
+                                     workspace: .elsewhere(exec: nil)),
+                      AcpAgentConfig(name: "Other", launch: AcpCommand(command: "other-acp"), cwd: "/other",
+                                     workspace: .elsewhere(exec: nil))]
+        manager.acpAgents = { agents }
+        var acp = AgentSession(callsign: "boxer", cwd: "/work", token: "B")
+        acp.backend = .acp(agentName: "Box")
+        manager.register(acp)
         backend = FakeScheduleBackend(dir: base)
         scheduler = SchedulerService(store: ScheduleStore(base: base), backend: backend,
                                      runConfig: TabRun.Config(busySeenTimeout: 0.05, turnTimeout: 0.3, pollInterval: 0.002,
                                                               injectReadyTimeout: 0.05, injectVerifyTimeout: 0.05),
-                                     providers: { [CCSwitchProvider(id: "p-kimi", name: "Kimi", env: [:])] })
+                                     providers: { [CCSwitchProvider(id: "p-kimi", name: "Kimi", env: [:])] },
+                                     agents: { agents })
         bridge = BridgeCore(manager: manager)
         bridge.scheduler = scheduler
         server = MCPServer(bridge: bridge)
     }
     override func tearDown() async throws { try? FileManager.default.removeItem(at: base) }
 
-    private func call(_ tool: String, _ args: [String: Any] = [:]) -> (text: String, isError: Bool) {
+    private func call(_ tool: String, _ args: [String: Any] = [:],
+                      token: String = "A") -> (text: String, isError: Bool) {
         let request: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                       "params": ["name": tool, "arguments": args]]
-        let data = server.handle(requestData: try! JSONSerialization.data(withJSONObject: request), sessionToken: "A")
+        let data = server.handle(requestData: try! JSONSerialization.data(withJSONObject: request), sessionToken: token)
         let result = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["result"] as? [String: Any] ?? [:]
         let text = (result["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
         return (text, result["isError"] as? Bool ?? true)
@@ -159,5 +170,124 @@ final class ScheduleToolsTests: XCTestCase {
         let result = call("schedule_list")
         XCTAssertTrue(result.isError)
         XCTAssertTrue(result.text.contains("not available"), result.text)
+    }
+
+    func testSetRunsOnAnAgentAndTheListSaysSo() {
+        let result = call("schedule_set", ["name": "box-report", "cron": "0 9 * * *", "prompt": "go", "agent": "box"])
+        XCTAssertFalse(result.isError, result.text)
+        XCTAssertTrue(result.text.contains("in /work (agent Box)"), result.text)
+        XCTAssertTrue(call("schedule_list").text.contains("agent Box"))
+    }
+
+    func testSetRefusesClaudeFlagsWithAnAgent() {
+        let result = call("schedule_set", ["name": "box-report", "cron": "0 9 * * *", "prompt": "go",
+                                           "agent": "Box", "model": "haiku"])
+        XCTAssertTrue(result.isError)
+        XCTAssertTrue(result.text.contains("model applies only to Claude Code runs"), result.text)
+    }
+
+    func testHistoryNamesTheAgentARunWasOn() async {
+        _ = call("schedule_set", ["name": "box-report", "cron": "0 9 * * *", "prompt": "go", "agent": "Box"])
+        _ = call("schedule_run", ["name": "box-report"])
+        await settle()
+        let history = call("schedule_history", ["name": "box-report"])
+        XCTAssertTrue(history.text.contains("on Box"), history.text)
+    }
+
+    // MARK: - An ACP caller keeps to its own agent
+
+    private func set(_ name: String, _ extra: [String: Any], token: String) -> (text: String, isError: Bool) {
+        var args: [String: Any] = ["name": name, "cron": "0 9 * * *", "prompt": "go"]
+        args.merge(extra) { $1 }
+        return call("schedule_set", args, token: token)
+    }
+
+    func testAnACPCallerSetDefaultsToItsOwnAgent() {
+        let result = set("mine", [:], token: "B")
+        XCTAssertFalse(result.isError, result.text)
+        XCTAssertTrue(result.text.contains("(agent Box)"), result.text)
+        XCTAssertFalse(set("mine2", ["agent": "box"], token: "B").isError)
+        XCTAssertTrue(call("schedule_list", token: "B").text.contains("agent Box"))
+    }
+
+    func testAnACPCallerCannotSetOntoAnotherAgentOrClaudeCode() {
+        for agent in ["Other", ""] {
+            let result = set("theirs", ["agent": agent, "cwd": base.path], token: "B")
+            XCTAssertTrue(result.isError, agent)
+            XCTAssertTrue(result.text.contains("only on its own agent (Box)"), result.text)
+        }
+        XCTAssertTrue(call("schedule_list").text.contains("(no schedules)"))
+    }
+
+    func testAnACPCallerCannotTouchAScheduleOnAnotherTarget() {
+        XCTAssertFalse(create("claude-job").isError)
+        XCTAssertFalse(set("other-job", ["agent": "Other"], token: "A").isError)
+        for name in ["claude-job", "other-job"] {
+            for result in [call("schedule_run", ["name": name], token: "B"),
+                           call("schedule_delete", ["name": name], token: "B"),
+                           set(name, ["prompt": "changed"], token: "B")] {
+                XCTAssertTrue(result.isError, name)
+                XCTAssertTrue(result.text.contains("only on its own agent (Box)"), result.text)
+            }
+            XCTAssertTrue(call("schedule_list", token: "B").text.contains(name))
+        }
+    }
+
+    func testAnACPCallerMayRunAndDeleteItsOwnAgentsSchedule() async {
+        XCTAssertFalse(set("mine", [:], token: "B").isError)
+        XCTAssertFalse(call("schedule_run", ["name": "mine"], token: "B").isError)
+        await settle()
+        XCTAssertFalse(call("schedule_delete", ["name": "mine"], token: "B").isError)
+    }
+
+    func testAnACPCallerWhoseAgentIsGoneIsRefused() {
+        XCTAssertFalse(set("mine", [:], token: "B").isError)
+        manager.acpAgents = { [] }
+        let setResult = set("mine", ["prompt": "changed"], token: "B")
+        XCTAssertTrue(setResult.isError)
+        XCTAssertTrue(setResult.text.contains("no ACP agent named \"Box\""), setResult.text)
+        let run = call("schedule_run", ["name": "mine"], token: "B")
+        XCTAssertTrue(run.isError)
+        XCTAssertTrue(run.text.contains("no ACP agent named \"Box\""), run.text)
+    }
+
+    func testAnACPCallerCannotRenameOntoAClaudeCodeSchedule() {
+        XCTAssertFalse(create("claude-job").isError)
+        XCTAssertFalse(set("mine", [:], token: "B").isError)
+        let result = set("mine", ["new_name": "claude-job"], token: "B")
+        XCTAssertTrue(result.isError, result.text)
+        let list = call("schedule_list").text
+        XCTAssertTrue(list.contains("mine"), list)
+        XCTAssertTrue(list.contains("claude-job"), list)
+        XCTAssertTrue(list.contains("folder \(base.path)"), list)
+        XCTAssertTrue(list.contains("model opus"), list)
+    }
+
+    func testAPTYCallerKeepsFullChoice() {
+        XCTAssertFalse(create("on-claude").isError)
+        XCTAssertFalse(set("on-box", ["agent": "Box"], token: "A").isError)
+        XCTAssertFalse(set("on-other", ["agent": "Other"], token: "A").isError)
+        XCTAssertFalse(set("on-box", ["agent": "", "cwd": base.path], token: "A").isError)
+        XCTAssertFalse(set("on-box", ["agent": "Other"], token: "A").isError)
+        let list = call("schedule_list", token: "A").text
+        XCTAssertTrue(list.contains("agent Other") && list.contains("model opus"), list)
+    }
+
+    /// The bridge's `delete_acp_agent` refuses an agent a schedule runs on, as Settings does.
+    func testDeletingAnAgentOverTheBridgeIsRefusedWhileASchedulesUsesIt() {
+        bridge.saveAcpAgents = { _ in XCTFail("an agent a schedule uses must not be deleted") }
+        XCTAssertFalse(set("on-other", ["agent": "Other"], token: "A").isError)
+        let refused = bridge.deleteAcpAgent(named: "Other")
+        XCTAssertFalse(refused.ok)
+        XCTAssertTrue(refused.message.contains("Schedules run on this agent: on-other"), refused.message)
+    }
+
+    func testTheOperatorKeepsFullChoice() {
+        XCTAssertTrue(bridge.scheduleSet(ScheduleSpec(name: "op-box", cron: "0 9 * * *", prompt: "go",
+                                                       agent: "Other")).ok)
+        XCTAssertTrue(bridge.scheduleSet(ScheduleSpec(name: "op-box", prompt: "again")).ok)
+        XCTAssertTrue(bridge.scheduleSet(ScheduleSpec(name: "op-claude", cron: "0 9 * * *", cwd: base.path,
+                                                      prompt: "go")).ok)
+        XCTAssertTrue(bridge.scheduleDelete(name: "op-box").ok)
     }
 }

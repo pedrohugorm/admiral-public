@@ -175,6 +175,20 @@ final class AppModel: ObservableObject {
             || ProcessInfo.processInfo.arguments.contains("-uiTestPanelOpen") {
         didSet { UserDefaults.standard.set(showTouchedReposPanel, forKey: "admiral.showFootprintPanel") }
     }
+    /// The right-side Activity panel: the selected tab's tool calls and hook notices
+    /// (`ChatActivity`). Persisted like Footprint; toggled from the toolbar / ⇧⌘A.
+    @Published var showActivityPanel: Bool = UserDefaults.standard.bool(forKey: "admiral.showActivityPanel") {
+        didSet {
+            UserDefaults.standard.set(showActivityPanel, forKey: "admiral.showActivityPanel")
+            if showActivityPanel, let id = sessions.selectedID { sessions.refreshActivity(id) }
+        }
+    }
+    /// Settings → Chat: tool calls and hook notices in the conversation (on), or folded into one
+    /// row per run with the full list in Activity (off). Profile-aware, unlike `@AppStorage`.
+    @Published var showToolCallsInChat = true {
+        didSet { chatDefaults.set(showToolCallsInChat, forKey: ChatRows.showToolCallsKey) }
+    }
+    private let chatDefaults: UserDefaults
     private var touchedPRFetch: [String: Date] = [:]   // repoRoot → last fetch
     private var touchedPRBranch: [String: String] = [:]  // repoRoot → branch-set signature last fetched for
     private var touchedPRInFlight: Set<String> = []
@@ -631,13 +645,18 @@ final class AppModel: ObservableObject {
     /// `-probeAgentsUI <dir>`: Settings → Agents and ACP tabs drawn into PNGs from a fixture,
     /// dark and light, no agent (see `AgentsProbe.swift`).
     private let probeAgentsUI: String?
+    /// `-probeRunsUI <dir>`: the Schedules sheet with an agent schedule, and the Chat's background
+    /// strip and its popover for a PTY and an ACP tab, drawn into PNGs from a fixture, dark and
+    /// light (see `RunsProbe.swift`).
+    private let probeRunsUI: String?
     private var timer: Timer?
     /// Optional isolation profile (from `ADMIRAL_PROFILE` / `-admiralProfile`). When set, the
     /// tab list and per-tab data (open-sessions restore, appearance, footprint) live in a
     /// separate UserDefaults suite, and the bridge socket gets its own path — so a dev/test
     /// instance starts with no tabs and never touches the default instance's tabs. nil = the
     /// normal shared instance, byte-identical to before.
-    private let profile: String?
+    /// Internal so a probe can require a resolved profile (a junk `ADMIRAL_PROFILE` resolves to none).
+    let profile: String?
     /// This instance's bridge socket path (profile-aware). Used both to serve the bridge and,
     /// exported as `ADMIRAL_SOCKET`, to point each session's injected relay at the right
     /// instance. Read by Settings → Bridge & API for display.
@@ -682,6 +701,7 @@ final class AppModel: ObservableObject {
         self.probeSheets = argValue("-probeSheets")
         self.probeGroupsUI = argValue("-probeGroupsUI")
         self.probeAgentsUI = argValue("-probeAgentsUI")
+        self.probeRunsUI = argValue("-probeRunsUI")
         let testHome = argValue("-uiTestClaudeHome").map { URL(fileURLWithPath: $0) }
         // Isolation profile: `ADMIRAL_PROFILE` env (primary — a dev instance is launched by
         // direct-exec with the var set) or `-admiralProfile <slug>`. When set, the tab stores
@@ -698,6 +718,9 @@ final class AppModel: ObservableObject {
             timeout: OperatorTokenStore.steadyTimeout)
         let storeDefaults: UserDefaults = self.profile
             .flatMap { UserDefaults(suiteName: "com.pedro.admiral.\($0)") } ?? .standard
+        self.chatDefaults = storeDefaults
+        // Initial value, not an assignment: the didSet would store the default for a user who never chose.
+        _showToolCallsInChat = Published(initialValue: ChatRows.showToolCalls(in: storeDefaults))
         let launchStore = LaunchOptionsStore(defaults: storeDefaults)
         self.launchOptionsStore = launchStore
         let bashRestoreStore = BashRestoreSettingsStore(defaults: storeDefaults)
@@ -839,7 +862,8 @@ final class AppModel: ObservableObject {
         manager.providerCatalog = { CCSwitchCatalog.load(bookmark: launchStore.load().ccSwitchBookmark) }
         let scheduler = SchedulerService(store: ScheduleStore(base: manager.supportDir), backend: manager,
                                          runConfig: TabRun.Config(turnTimeout: 60 * 60),
-                                         providers: { [weak manager] in manager?.providerCatalog() ?? [] })
+                                         providers: { [weak manager] in manager?.providerCatalog() ?? [] },
+                                         agents: { acpAgentStore.load() })
         self.scheduler = scheduler
         bridge.scheduler = scheduler
 
@@ -1247,6 +1271,11 @@ final class AppModel: ObservableObject {
         // Agents UI probe: same place — fixture ACP tabs with no agent, no bridge, no restore.
         if let dir = probeAgentsUI {
             runAgentsUIProbe(dir: dir)
+            return
+        }
+        // Runs UI probe: same place — fixture schedules and tabs with no process, no agent, no restore.
+        if let dir = probeRunsUI {
+            runRunsUIProbe(dir: dir)
             return
         }
 
@@ -1678,7 +1707,20 @@ final class AppModel: ObservableObject {
         sessions.answerAsk(session.id, questions: questions, answers: answers)
     }
 
+    /// The question overlay's Cancel: dismiss the open question without answering.
+    func cancelAsk(_ session: AgentSession) { sessions.cancelAsk(session.id) }
+
     func interrupt(_ session: AgentSession) { sessions.interrupt(session.id) }
+
+    /// What a click on a chat link does, for the tab's Chat and an expanded message alike: a
+    /// file opens through `openChatFile`, a web link goes to the system, anything else is dropped.
+    var chatOpenURL: OpenURLAction {
+        OpenURLAction { [weak self] url in
+            guard url.isFileURL else { return TerminalLink.isWebURL(url) ? .systemAction : .discarded }
+            self?.openChatFile(url)
+            return .handled
+        }
+    }
 
     /// A file path clicked in the chat. `#L52` (the line the message named) is honoured by
     /// asking VS Code to open there; without a line, or without VS Code, the file opens in
@@ -1728,6 +1770,8 @@ final class AppModel: ObservableObject {
         if let id = sessions.selectedID { sessions.refreshConversation(id) }
         if let id = sessions.selectedID {
             sessions.refreshChat(id)
+            sessions.refreshBackgroundWork(id)       // subagents / background commands; prunes lingering rows
+            if showActivityPanel, selectedGroup == nil { sessions.refreshActivity(id) }
             sessions.refreshGitBranch(for: id)       // branch can change mid-session (e.g. a new PR branch)
             sessions.backfillTouchedRepos(for: id)   // one-time seed from the existing transcript
             sessions.refreshTouchedRepos(for: id)
