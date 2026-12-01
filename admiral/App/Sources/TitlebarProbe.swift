@@ -10,7 +10,9 @@ import AdmiralCore
 /// out empty the header looks right and nothing moves — a silent failure only a real drag
 /// reveals. So this asserts on the region itself (AppKit's own description of it): the empty
 /// header is in it, the toolbar buttons are not, the header still shows the pane color, and the
-/// buttons still click. With a transcript it repeats the checks with that tab open in Chat.
+/// buttons still click, in both sidebar positions (Settings → Appearance), and that each end's
+/// toolbar button toggles the pane at that edge. With a transcript it repeats the checks with that
+/// tab open in Chat.
 extension AppModel {
     func runTitlebarProbe(proof: String, transcript: String?) {
         Task { @MainActor in
@@ -92,10 +94,16 @@ extension AppModel {
                       region.isEmpty ? "the drag region is empty"
                           : outside.isEmpty ? "\(empty.count) points in a \(region.count)-rect region"
                           : "not draggable at x=\(outside.map { Int($0.x) })")
-                let grabbed = platters.map { NSPoint(x: $0.midX, y: $0.midY) }
-                    .filter { p in region.contains { $0.contains(p) } }
-                check("\(label): buttons stay out of the drag region", grabbed.isEmpty,
-                      grabbed.isEmpty ? "\(platters.count) button groups excluded" : "draggable at x=\(grabbed.map { Int($0.x) })")
+                // Each button's own centre: a platter's midpoint can fall in the gap between two buttons.
+                let buttons = views(frameView, named: "NSToolbarPlatterView")
+                    .flatMap { views($0, named: "NSToolbarItemViewer") }
+                    .map { $0.convert($0.bounds, to: nil) }
+                    .map { NSPoint(x: $0.midX, y: $0.midY) }
+                let grabbed = buttons.filter { p in region.contains { $0.contains(p) } }
+                check("\(label): buttons stay out of the drag region", !buttons.isEmpty && grabbed.isEmpty,
+                      buttons.isEmpty ? "no toolbar buttons found"
+                          : grabbed.isEmpty ? "\(buttons.count) buttons excluded"
+                          : "draggable at x=\(grabbed.map { Int($0.x) })")
 
                 let shot = NSRect(x: 0, y: header.minY - 60, width: header.width, height: header.height + 60)
                 guard let rep = frameView.bitmapImageRepForCachingDisplay(in: shot) else {
@@ -139,17 +147,41 @@ extension AppModel {
                       "\(before) → \(flipped) → \(restored)")
             }
 
-            checkHeader("tab")
-            let savedSidebar = sidebarCollapsed, savedFootprint = showTouchedReposPanel
-            let platters = views(frameView, named: "NSToolbarPlatterView")
-                .map { $0.convert($0.bounds, to: nil) }.sorted { $0.minX < $1.minX }
-            if let leading = platters.first, let trailing = platters.last {
-                await checkToggle("sidebar", at: leading.midX) { sidebarCollapsed }
-                // The Footprint toggle is the trailing group's last button.
-                await checkToggle("footprint", at: trailing.maxX - 20) { showTouchedReposPanel }
+            /// The whole window, for looking at the layout.
+            func saveWindow(_ label: String) {
+                guard let rep = frameView.bitmapImageRepForCachingDisplay(in: frameView.bounds) else { return }
+                frameView.cacheDisplay(in: frameView.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?
+                    .write(to: URL(fileURLWithPath: proof + ".\(label)-window.png"))
             }
-            sidebarCollapsed = savedSidebar
-            showTouchedReposPanel = savedFootprint
+            @MainActor func isOpen(_ pane: WindowLayout.Pane) -> Bool {
+                pane == .sidebar ? !sidebarCollapsed : showTouchedReposPanel
+            }
+
+            let savedSidebar = sidebarCollapsed, savedFootprint = showTouchedReposPanel
+            let savedPosition = sidebarPosition
+            for position in SidebarPosition.allCases {
+                sidebarPosition = position
+                try? await Task.sleep(for: .seconds(1))
+                let label = position == .left ? "tab" : "tab-right"
+                checkHeader(label)
+                saveWindow(label)
+                // The leading button toggles the pane at the window's left edge, the trailing
+                // group's last one the right edge's (`WindowLayout`).
+                let layout = windowLayout
+                let platters = views(frameView, named: "NSToolbarPlatterView")
+                    .map { $0.convert($0.bounds, to: nil) }.sorted { $0.minX < $1.minX }
+                if let leading = platters.first, let trailing = platters.last {
+                    await checkToggle("\(label): leading \(layout.leadingToggle.rawValue)", at: leading.midX) {
+                        isOpen(layout.leadingToggle)
+                    }
+                    await checkToggle("\(label): trailing \(layout.trailingToggle.rawValue)",
+                                      at: trailing.maxX - 20) { isOpen(layout.trailingToggle) }
+                }
+                sidebarCollapsed = savedSidebar
+                showTouchedReposPanel = savedFootprint
+            }
+            sidebarPosition = savedPosition
 
             if let transcript {
                 if config.features.chatView {

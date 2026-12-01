@@ -136,6 +136,17 @@ final class ChatHookTests: XCTestCase {
         XCTAssertNil(ChatFolder.fold(events).openAsk)
     }
 
+    /// A hook notice is activity, not conversation: one written after an open card (a parallel
+    /// call's PreToolUse hook) does not hide that the agent is waiting on the user.
+    func testAHookNoticeAfterAnOpenCardStillWaits() {
+        let events = [ChatEvent(ts: "1", kind: .prompt, text: "go"), ask(),
+                      ChatEvent(ts: "3", kind: .hook, text: "PreToolUse:Bash says: bounded")]
+        let folded = ChatFolder.fold(events)
+        XCTAssertTrue(folded.isWaiting)
+        guard case let .hook(_, text, _)? = folded.items.last else { return XCTFail("\(folded.items)") }
+        XCTAssertEqual(text, "PreToolUse:Bash says: bounded")
+    }
+
     /// A tool call written after an open card (a parallel call, a call whose input came late)
     /// does not hide that the agent is waiting on the user.
     func testAToolItemAfterAnOpenCardStillWaits() {
@@ -162,6 +173,30 @@ final class ChatHookTests: XCTestCase {
         XCTAssertEqual(folded.items.count, 3, "no item of its own")
         events.append(ChatEvent(ts: "4", kind: .needs, text: "Run make"))
         XCTAssertTrue(ChatFolder.fold(events).isWaiting)
+    }
+
+    /// The answers close the open card and stay on it as the record; a later card is untouched.
+    func testAnsweredClosesTheOpenCardWithItsAnswers() throws {
+        var events = [ChatEvent(ts: "1", kind: .prompt, text: "go"), ask(),
+                      ChatEvent(ts: "2", kind: .answered, answers: ["Red"])]
+        var folded = ChatFolder.fold(events)
+        XCTAssertNil(folded.openAsk)
+        guard case let .ask(_, _, _, open, answers)? = folded.items.last else { return XCTFail("\(folded.items)") }
+        XCTAssertFalse(open)
+        XCTAssertEqual(answers, ["Red"])
+        events.append(ask())
+        folded = ChatFolder.fold(events)
+        XCTAssertNotNil(folded.openAsk, "the next card is open")
+        guard case let .ask(_, _, _, _, later)? = folded.items.last else { return XCTFail() }
+        XCTAssertNil(later)
+    }
+
+    func testAnswersRoundTripThroughTheLedger() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ans-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        ChatLedger.append(ChatEvent(ts: "2026-09-21T10:00:00Z", kind: .answered, answers: ["a", "b"]),
+                          base: dir, session: "s")
+        XCTAssertEqual(ChatLedger.read(base: dir, session: "s").first?.answers, ["a", "b"])
     }
 
     private let stoppedTask = """

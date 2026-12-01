@@ -814,13 +814,14 @@ final class MCPServerTests: XCTestCase {
         XCTAssertTrue(host.spawned.isEmpty)
     }
 
-    func testScheduleSetFromACPCallerRefused() throws {
+    /// An ACP caller is no longer refused the schedule tools up front: with no scheduler attached every
+    /// one reaches the tool and gets the scheduler's own answer (ScheduleToolsTests has the rules).
+    func testScheduleToolsReachTheToolForAnACPCaller() throws {
         let (server, _, _) = makeACPServer()
         for name in ["schedule_set", "schedule_list", "schedule_delete", "schedule_run", "schedule_history"] {
             let reply = try call(server, name, ["name": "nightly", "cron": "0 3 * * *", "prompt": "hi"],
                                  .session("P"))
-            XCTAssertTrue(reply.isError, name)
-            XCTAssertEqual(reply.text, "schedules can't target ACP agents yet", name)
+            XCTAssertEqual(reply.text, "schedules are not available in this Admiral", name)
         }
     }
 

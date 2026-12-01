@@ -232,6 +232,7 @@ final class TranscriptMirrorTests: XCTestCase {
             case let .prompt(_, text, _, _): "prompt: \(text)"
             case let .reply(_, text, _): "reply: \(text)"
             case let .notice(_, text, _): "notice: \(text)"
+            case let .hook(_, text, _): "hook: \(text)"
             default: "other"
             }
         }
@@ -291,6 +292,24 @@ final class TranscriptMirrorTests: XCTestCase {
         XCTAssertEqual(chat(url), [])
         m.apply(.queryFinished)
         XCTAssertEqual(chat(url), ["reply: Deploy still running."])
+    }
+
+    /// A hook notice lands as its own line between the agent's messages (never merged into
+    /// them), and is no user line: nothing reads it as a prompt.
+    func testAHookNoticeIsItsOwnLineNotPartOfTheReply() throws {
+        let (m, url) = make()
+        m.apply(.agentMessage("Running the tests."))
+        m.apply(.informational(text: "PreToolUse:Bash says: Hook: bounded jest.", level: "notice"))
+        m.apply(.agentMessage("All green."))
+        m.apply(.informational(text: "Connection restored", level: "warning"))
+        m.endTurn()
+        XCTAssertEqual(chat(url), [
+            "reply: Running the tests.", "hook: PreToolUse:Bash says: Hook: bounded jest.",
+            "reply: All green.", "notice: Connection restored",
+        ])
+        XCTAssertEqual(TurnCapture.userTexts(in: try Data(contentsOf: url)), [])
+        let turns = TranscriptParser.parse(lines: lines(url)).turns
+        XCTAssertFalse(turns.contains { if case .user = $0 { return true } else { return false } })
     }
 
     func testReplayedUserMessageIsAUserLine() throws {

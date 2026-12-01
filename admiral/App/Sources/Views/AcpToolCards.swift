@@ -6,6 +6,8 @@ import AdmiralCore
 /// Collapsed by default; a call with nothing to show doesn't open.
 struct ToolCard: View {
     let tool: ChatTool
+    /// A label before the status mark — the Activity panel's duration. Chat leaves it off.
+    var trailing: String? = nil
 
     @State private var expanded = false
     @Environment(\.toolCardsStartExpanded) private var startExpanded
@@ -54,6 +56,9 @@ struct ToolCard: View {
                     .truncationMode(.middle)
                     .help(tool.title)
                 Spacer(minLength: 6)
+                if let trailing {
+                    Text(trailing).font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.secondaryText)
+                }
                 if hasDetail {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
@@ -95,6 +100,10 @@ struct ToolCard: View {
 extension EnvironmentValues {
     /// Probe only: every tool card opens already expanded (`-probeAgentsUI` draws the details).
     @Entry var toolCardsStartExpanded = false
+    /// Probe only: every folded run of activity in Chat opens already expanded.
+    @Entry var chatActivityRunsStartExpanded = false
+    /// Probe only: a reply's hover controls (Copy, Expand) show without a pointer over it.
+    @Entry var chatControlsRevealed = false
 }
 
 /// Running, done or failed: a spinner, a green check, a red cross.
@@ -172,6 +181,7 @@ private struct ToolOutputView: View {
 /// An edit's diff: the path (with a badge for a new file), then each hunk's lines with both
 /// texts' line numbers in the gutter. Long diffs stop at 40 lines until "Show all".
 private struct ToolDiffView: View {
+    @Environment(\.accentStyle) private var accentStyle
     let path: String
     let created: Bool
     private let rows: [LineDiff.NumberedLine]
@@ -228,7 +238,7 @@ private struct ToolDiffView: View {
                     Button("Show all \(rows.count) lines") { showAll = true }
                         .buttonStyle(.plain)
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Theme.accent)
+                        .foregroundStyle(accentStyle.color)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                 }
             }
