@@ -457,7 +457,14 @@ extension SessionManager {
         guard FileManager.default.fileExists(atPath: record.cwd, isDirectory: &isDir), isDir.boolValue else {
             return .skip(reason: "folder \(record.cwd) is gone")
         }
-        return .pty(resume: !record.isBash && hasTranscript(sessionID: record.sessionID, cwd: record.cwd))
+        guard record.claudeProfile.map({ ClaudeProfiles.isValidSlug($0) }) ?? true else {
+            return .skip(reason: "profile \"\(record.claudeProfile ?? "")\" is not a profile name")
+        }
+        if let slug = record.claudeProfile, let refusal = claudeProfileStore?.profile(slug)?.refusal(cwd: record.cwd) {
+            return .skip(reason: refusal)
+        }
+        return .pty(resume: !record.isBash && hasTranscript(
+            sessionID: record.sessionID, cwd: record.cwd, profile: record.claudeProfile))
     }
 
     /// Reopen a saved ACP tab (a `.acp` restore plan) at its local id.

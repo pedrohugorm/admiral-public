@@ -27,8 +27,21 @@ struct NewTerminalForm: View {
     @State private var agentID: UUID?
     /// Import sessions…: nil = not asked; the list once the agent answered.
     @State private var imported: [(acpSessionID: String, title: String?)]?
+    /// Settings → Profiles, read when the form opens; nil = the default profile (preselected).
+    @State private var profiles: [ClaudeProfile] = []
+    @State private var profileSlug: String?
+    /// Picked by hand (or given to `init`). Until then the picker follows the folder: the profile
+    /// marked in Settings as used when none is chosen, where its folders allow, else default.
+    @State private var profileChosen = false
     @State private var importing = false
     @FocusState private var nameFocused: Bool
+
+    /// Opens on the default profile (nil) unless told otherwise — the probe draws a chosen one.
+    init(profile: String? = nil, folder: String = "~/") {
+        _profileSlug = State(initialValue: profile)
+        _profileChosen = State(initialValue: profile != nil)
+        _folder = State(initialValue: folder)
+    }
 
     private var isBash: Bool { model.newSessionMode == .bash }
     private var agent: AcpAgentConfig? { isBash ? nil : agents.first { $0.id == agentID } }
@@ -51,8 +64,18 @@ struct NewTerminalForm: View {
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: expandedFolder, isDirectory: &isDir) && isDir.boolValue
     }
+    /// A profile runs claude on this Mac, so a bash tab or an ACP agent's tab has none to pick.
+    /// Shown even with only the default profile, so where to choose one is never hidden.
+    private var offersProfiles: Bool { !isBash && agent == nil }
+    private var chosenProfile: ClaudeProfile? {
+        offersProfiles ? profiles.first { $0.slug == profileSlug } : nil
+    }
+    /// Why the chosen profile will not open in this folder; nil when it will.
+    private var profileRefusal: String? {
+        folderValid ? chosenProfile?.refusal(cwd: expandedFolder) : nil
+    }
     private var canCreate: Bool {
-        !agentName.trimmingCharacters(in: .whitespaces).isEmpty && folderValid
+        !agentName.trimmingCharacters(in: .whitespaces).isEmpty && folderValid && profileRefusal == nil
     }
 
     var body: some View {
@@ -75,6 +98,19 @@ struct NewTerminalForm: View {
             if !folder.isEmpty && !folderValid {
                 Text(agent == nil ? "Not a folder: \(expandedFolder)" : "Must be an absolute path")
                     .font(.system(size: 11)).foregroundStyle(.red)
+            }
+            if offersProfiles { profilePicker }
+            if profileRefusal != nil, let profile = chosenProfile {
+                let folders = profile.allowedFolders.map { ($0 as NSString).abbreviatingWithTildeInPath }
+                let names = profile.allowedFolders.map { ($0 as NSString).lastPathComponent }
+                Label(folders.isEmpty
+                        ? "\(profile.slug) has no folders yet — add one in Settings → Profiles."
+                        : "\(profile.slug) opens only in \(names.joined(separator: ", ")). Choose one of those folders or another profile.",
+                      systemImage: "lock.fill")
+                    .font(.system(size: 11)).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(folders.joined(separator: "\n"))
+                    .accessibilityIdentifier("new-session-profile-refusal")
             }
             if canUseCustomModel { customModelRow }
             VStack(alignment: .leading, spacing: 3) {
@@ -112,6 +148,9 @@ struct NewTerminalForm: View {
             providerID = model.launchOptionsStore.load().providerID
             scratch = model.scratchByDefault
             agents = model.acpAgents
+            profiles = model.claudeProfiles
+            if let slug = profileSlug, !profiles.contains(where: { $0.slug == slug }) { profileSlug = nil }
+            followFallback()
             if !isBash, let start = model.acpAgentStore.defaultAgent() {
                 agentID = start.id
                 folder = start.cwd
@@ -121,6 +160,7 @@ struct NewTerminalForm: View {
             imported = nil
             folder = agent?.cwd ?? "~/"
         }
+        .onChange(of: folder) { followFallback() }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
             if case let .success(urls) = result, let url = urls.first { folder = url.path }
         }
@@ -183,6 +223,58 @@ struct NewTerminalForm: View {
                     .foregroundStyle(Theme.secondaryText)
                     .lineLimit(1)
             }
+        }
+    }
+
+    /// Until a profile is picked by hand, the one Settings marks as used when none is chosen —
+    /// where its folders allow this folder — else the default login (`ClaudeProfiles.resolve`,
+    /// the same rule an MCP commission with no profile follows).
+    private func followFallback() {
+        guard !profileChosen else { return }
+        profileSlug = ClaudeProfiles.resolve(nil, cwd: expandedFolder, among: profiles)
+    }
+
+    /// The Claude account this tab bills: the default one, or one of Settings → Profiles.
+    private var profilePicker: some View {
+        let account = ClaudeProfiles.account(slug: profileSlug, defaultHome: model.sessions.claudeHome)
+        let followsFallback = !profileChosen && profileSlug != nil
+        return VStack(alignment: .leading, spacing: 5) {
+            labeled("Profile", required: false) {
+                HStack(spacing: 8) {
+                    ProfileAvatar(slug: profileSlug, size: 18)
+                    Picker("", selection: Binding(get: { profileSlug },
+                                                  set: { profileSlug = $0; profileChosen = true })) {
+                        Text("default").tag(String?.none)
+                        ForEach(profiles) { Text($0.slug).tag(String?.some($0.slug)) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("new-session-profile")
+                    Button("Manage\u{2026}") {
+                        dismiss()
+                        model.openSettings(.profiles)
+                    }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("new-session-manage-profiles")
+                    Spacer(minLength: 0)
+                }
+            }
+            Group {
+                if let account {
+                    Text((followsFallback ? "Used for this folder by default · " : "")
+                         + "Bills \(account.email)\(account.organization.map { " · \($0)" } ?? "")")
+                        .foregroundStyle(Theme.secondaryText)
+                } else if profileSlug != nil {
+                    Text("Not signed in yet — claude asks you to log in when the tab opens.")
+                        .foregroundStyle(.orange)
+                } else if profiles.isEmpty {
+                    Text("Add profiles for other Claude accounts in Settings → Profiles.")
+                        .foregroundStyle(Theme.secondaryText)
+                }
+            }
+            .font(.system(size: 10.5))
+            .lineLimit(1).truncationMode(.middle)
+            .accessibilityIdentifier("new-session-profile-account")
         }
     }
 
@@ -256,7 +348,8 @@ struct NewTerminalForm: View {
         model.newSession(
             name: agentName, cwd: expandedFolder,
             provider: useCustomModel ? provider : nil,
-            scratch: scratch
+            scratch: scratch,
+            claudeProfile: chosenProfile?.slug
         )
         dismiss()
     }

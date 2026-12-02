@@ -47,6 +47,9 @@ public final class SessionManager: ObservableObject {
     private var backfilledIDs: Set<UUID> = []
     private let host: TerminalHost
     public let claudeHome: URL
+    /// Settings → Profiles. Consulted at every commission so a profile's folder restriction
+    /// holds on every path into a tab (New form, restore, reload, fork). Nil = no restrictions.
+    public var claudeProfileStore: ClaudeProfileStore?
     private let executablePath: String
     /// Environment entries injected into every spawned agent (notably a full PATH, so
     /// a Finder-launched app's node-based `claude` can find `node` and its tools).
@@ -192,6 +195,22 @@ public final class SessionManager: ObservableObject {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
     }
 
+    /// The claude config dir behind a Claude account profile: `claudeHome` for the default
+    /// (nil), else that profile's `CLAUDE_CONFIG_DIR`. Its `sessions/` holds the tab's pid file
+    /// (status, messaging socket); its `projects/` its transcript.
+    public func claudeHome(profile: String?) -> URL {
+        profile.map { ClaudeProfiles.configDir(slug: $0, defaultHome: claudeHome) } ?? claudeHome
+    }
+
+    public func claudeHome(for session: AgentSession) -> URL { claudeHome(profile: session.claudeProfile) }
+
+    /// Every config dir an open tab's claude writes its session file into — the default one
+    /// always, plus each profile in use.
+    var sessionFileHomes: [URL] {
+        let profiles = Set(sessions.compactMap(\.claudeProfile)).sorted()
+        return [claudeHome] + profiles.map { claudeHome(profile: $0) }
+    }
+
     public var selectedSession: AgentSession? {
         guard let id = selectedID else { return nil }
         return sessions.first { $0.id == id }
@@ -207,7 +226,7 @@ public final class SessionManager: ObservableObject {
     public func handle(for id: UUID) -> TerminalHandle? { (drivers[id] as? PTYSessionDriver)?.handle }
 
     /// A PTY tab's driver. It reads the tab's record and `sendPeerMessage` at delivery time.
-    private func ptyDriver(_ id: UUID, handle: TerminalHandle) -> PTYSessionDriver {
+    private func ptyDriver(_ id: UUID, handle: TerminalHandle, claudeHome: URL) -> PTYSessionDriver {
         PTYSessionDriver(
             host: host, handle: handle, claudeHome: claudeHome,
             session: { [weak self] in self?.sessions.first { $0.id == id } },
@@ -313,7 +332,8 @@ public final class SessionManager: ObservableObject {
         teamName: String? = nil, scratch: Bool = false,
         provider: CCSwitchProvider? = nil,
         model: String? = nil, effort: String? = nil,
-        clientTools: [ClientToolSpec]? = nil
+        clientTools: [ClientToolSpec]? = nil,
+        claudeProfile: String? = nil
     ) -> AgentSession {
         // Fall back to the manager's configured recipe (matches `executablePath`). The
         // provider is consulted fresh so launch-options edits reach the next commission.
@@ -322,9 +342,18 @@ public final class SessionManager: ObservableObject {
         // effort that is not what it claims (a restored record, a runs.jsonl entry, a schedule
         // file) is refused: nothing is spawned, and the returned session carries no claude
         // session id and is never added — callers already treat that as "no tab started".
-        guard Self.launchValuesValid(sessionID: sessionID, model: model, effort: effort) else {
+        // A profile that is not a slug is refused the same way: it becomes a path.
+        guard Self.launchValuesValid(sessionID: sessionID, model: model, effort: effort),
+              claudeProfile.map({ ClaudeProfiles.isValidSlug($0) }) ?? true else {
             return AgentSession(callsign: callsign, agentType: agentType, cwd: cwd, status: .shell)
         }
+        // A profile restricted to some folders opens nowhere else — not on restore, reload or
+        // fork either, so a folder taken off the list stops its tabs coming back there.
+        if let slug = claudeProfile, let refusal = claudeProfileStore?.profile(slug)?.refusal(cwd: cwd) {
+            NSLog("Admiral commission refused for %@: %@", callsign, refusal)
+            return AgentSession(callsign: callsign, agentType: agentType, cwd: cwd, status: .shell)
+        }
+        let home = claudeHome(profile: claudeProfile)
         let sessionID = sessionID ?? UUID().uuidString.lowercased()
         let managesSessionID = agentType.defaultArgs.contains { $0.contains(Self.sessionIDPlaceholder) }
         // claude is launched plainly — `team` is a bridge/Admiral-level label only (used
@@ -364,6 +393,7 @@ public final class SessionManager: ObservableObject {
             avatarSymbol: appearance.symbol,
             scratch: scratch
         )
+        session.claudeProfile = claudeProfile
         // Restore this session's touched-repo footprint (managed sessions only) so a resumed
         // session shows the repos it had written to, not an empty panel.
         if managesSessionID {
@@ -404,6 +434,9 @@ public final class SessionManager: ObservableObject {
         // any UTF-8 locale already in the environment.
         if Self.needsUTF8Locale(env) { env["LANG"] = Self.preferredUTF8Locale }
         for (key, value) in environmentOverrides { env[key] = value }
+        // A Claude account profile is its config dir: claude reads its login, sessions/ and
+        // .claude.json from there. The default profile sets nothing, exactly as before.
+        if claudeProfile != nil { env["CLAUDE_CONFIG_DIR"] = home.path }
         // Color killers often ride in from whatever launched the GUI app (Cursor, a shell
         // with NO_COLOR=1, CI wrappers). chalk / Claude Code treat NO_COLOR or FORCE_COLOR=0
         // as "emit no SGR" — near black-and-white TUI — even when COLORTERM=truecolor is set.
@@ -516,7 +549,7 @@ public final class SessionManager: ObservableObject {
         // A corrupt config is left untouched and the spawn still happens.
         if clientTools != nil {
             ClaudeProjectTrust.ensureAccepted(
-                cwd: cwd, claudeConfigURL: ClaudeProjectTrust.configURL(claudeHome: claudeHome))
+                cwd: cwd, claudeConfigURL: ClaudeProfiles.globalConfigURL(slug: claudeProfile, defaultHome: claudeHome))
         }
 
         let id = session.id
@@ -530,7 +563,7 @@ public final class SessionManager: ObservableObject {
             }
         )
         session.claudePID = handle.pid
-        drivers[id] = ptyDriver(id, handle: handle)
+        drivers[id] = ptyDriver(id, handle: handle, claudeHome: home)
         sessions.append(session)
         syncRedactionFlags()
         // A scratch tab must not yank focus from whatever the user is doing (the New form
@@ -572,9 +605,11 @@ public final class SessionManager: ObservableObject {
     private func forkPTY(_ source: AgentSession) {
         let id = source.id
         guard let sourceSID = source.claudeSessionID,
-              hasTranscript(sessionID: sourceSID, cwd: source.cwd) else { return }
+              hasTranscript(sessionID: sourceSID, cwd: source.cwd, profile: source.claudeProfile) else { return }
         let newID = UUID().uuidString.lowercased()
-        let cwd = source.cwd, home = claudeHome, callsign = source.callsign
+        let cwd = source.cwd, home = claudeHome(for: source), callsign = source.callsign
+        // ...and on the same account: the clone sits in that profile's projects/.
+        let profile = source.claudeProfile
         let title = source.displayTitle, color = source.avatarColorHex, symbol = source.avatarSymbol
         // A fork of a Kimi tab is a Kimi tab: the clone continues the same conversation, so it
         // must continue it on the same endpoint.
@@ -586,7 +621,8 @@ public final class SessionManager: ObservableObject {
                 guard let self else { return }
                 let fork = self.commission(
                     callsign: callsign, cwd: cwd, sessionID: newID, resume: true,
-                    provider: sourceProvider)
+                    provider: sourceProvider, claudeProfile: profile)
+                guard fork.claudeSessionID != nil else { return }  // refused: no tab to settle
                 self.settleFork(fork.id, of: id, title: title, color: color, symbol: symbol)
             }
         }
@@ -615,7 +651,7 @@ public final class SessionManager: ObservableObject {
 
     /// Register a session created elsewhere (tests / future adoption).
     public func register(_ session: AgentSession, handle: TerminalHandle? = nil) {
-        if let handle { drivers[session.id] = ptyDriver(session.id, handle: handle) }
+        if let handle { drivers[session.id] = ptyDriver(session.id, handle: handle, claudeHome: claudeHome(for: session)) }
         sessions.append(session)
         if selectedID == nil { selectedID = session.id }
     }
@@ -625,8 +661,8 @@ public final class SessionManager: ObservableObject {
 
     /// Whether claude has written a transcript for this session id in `cwd` — i.e. it can
     /// be `--resume`d. False for an empty session that never had a turn (recreate fresh).
-    public func hasTranscript(sessionID: String, cwd: String) -> Bool {
-        let path = claudeHome.appendingPathComponent("projects")
+    public func hasTranscript(sessionID: String, cwd: String, profile: String? = nil) -> Bool {
+        let path = claudeHome(profile: profile).appendingPathComponent("projects")
             .appendingPathComponent(TranscriptLocator.encodeProjectDir(cwd))
             .appendingPathComponent("\(sessionID).jsonl")
         return FileManager.default.fileExists(atPath: path.path)
@@ -712,14 +748,20 @@ public final class SessionManager: ObservableObject {
         let relaunch: () -> AgentSession
         switch old.backend {
         case .pty:
+            // A profile whose folder rule no longer covers this tab would refuse the relaunch:
+            // leave it running rather than kill it for nothing.
+            if let slug = old.claudeProfile, claudeProfileStore?.profile(slug)?.refusal(cwd: old.cwd) != nil {
+                return nil
+            }
             relaunch = { [unowned self] in
                 // Resuming if a transcript exists (else recreate fresh at that id — the same
                 // rule launch-time restore uses). commission restores the saved
                 // appearance/team/footprint and re-injects the hook settings + bridge MCP + --name.
                 commission(
                     callsign: old.callsign, cwd: old.cwd, agentType: old.agentType,
-                    sessionID: sid, resume: hasTranscript(sessionID: sid, cwd: old.cwd),
-                    teamName: old.teamName, scratch: old.scratch, provider: provider(for: old))
+                    sessionID: sid, resume: hasTranscript(sessionID: sid, cwd: old.cwd, profile: old.claudeProfile),
+                    teamName: old.teamName, scratch: old.scratch, provider: provider(for: old),
+                    claudeProfile: old.claudeProfile)
             }
         case let .acp(agentName):
             guard let agent = acpAgent(named: agentName) else { return nil }
@@ -865,10 +907,11 @@ public final class SessionManager: ObservableObject {
     /// reconciles it. A retry queue would only make that race noisier.
     private func pushName(_ name: String, to session: AgentSession) {
         guard let sid = session.claudeSessionID,
-              let file = ClaudeSessionFile.all(claudeHome: claudeHome)
+              case let home = claudeHome(for: session),
+              let file = ClaudeSessionFile.all(claudeHome: home)
                   .first(where: { $0.sessionId == sid && $0.isAddressable })
         else { return }
-        try? ClaudeMessagingSocket.rename(name, on: file, claudeHome: claudeHome)
+        try? ClaudeMessagingSocket.rename(name, on: file, claudeHome: home)
     }
 
     /// Set the avatar's color (`#RRGGBB`) and/or SF Symbol; nil clears that override.
@@ -899,6 +942,7 @@ public final class SessionManager: ObservableObject {
         var record = OpenSessionRecord(
             cwd: s.cwd, sessionID: sid, callsign: s.callsign, teamName: s.teamName,
             providerID: s.providerID, agentTypeID: s.agentType.id)
+        record.claudeProfile = s.claudeProfile
         if case let .acp(agentName) = s.backend {
             guard let acpSessionID = s.acpSessionID else { return }
             record.acpAgentName = agentName
@@ -1072,7 +1116,7 @@ public final class SessionManager: ObservableObject {
         // known session id, that means the exact `<sid>.jsonl` — so a creation-date
         // fallback (used before that file appears) UPGRADES to it. Otherwise, resolve once.
         if let spawnedSid = session.claudeSessionID, session.spawnedAt != nil {
-            let exact = claudeHome.appendingPathComponent("projects")
+            let exact = claudeHome(for: session).appendingPathComponent("projects")
                 .appendingPathComponent(TranscriptLocator.encodeProjectDir(session.cwd))
                 .appendingPathComponent("\(spawnedSid).jsonl").path
             guard session.transcriptPath != exact else { return }
@@ -1083,7 +1127,7 @@ public final class SessionManager: ObservableObject {
         // thread — they froze the UI every tick. Resolve off-main, then hop back.
         resolvingIDs.insert(id)
         let cwd = session.cwd
-        let home = claudeHome
+        let home = claudeHome(for: session)
         let sessionID = session.claudeSessionID
         let spawnedAt = session.spawnedAt
         let isOwnSpawn = spawnedAt != nil
@@ -1251,7 +1295,8 @@ public final class SessionManager: ObservableObject {
     /// (no sessionId) fall back to the pid file.
     public func refreshStatuses() {
         var bySession: [String: ClaudeSessionFile] = [:]
-        for f in ClaudeSessionFile.all(claudeHome: claudeHome) {
+        // Each profile's claude writes its session file in its own config dir.
+        for f in sessionFileHomes.flatMap({ ClaudeSessionFile.all(claudeHome: $0) }) {
             guard let sid = f.sessionId else { continue }
             if let cur = bySession[sid], (cur.updatedAt ?? 0) >= (f.updatedAt ?? 0) { continue }
             bySession[sid] = f
@@ -1275,7 +1320,7 @@ public final class SessionManager: ObservableObject {
                     adoptName(session.id, claudeName)
                 }
             } else if let pid = session.claudePID,
-                      let file = ClaudeSessionFile.read(pid: pid, claudeHome: claudeHome) {
+                      let file = ClaudeSessionFile.read(pid: pid, claudeHome: claudeHome(for: session)) {
                 status = file.status
             } else {
                 status = nil

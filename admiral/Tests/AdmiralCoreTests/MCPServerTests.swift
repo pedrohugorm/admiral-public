@@ -30,6 +30,7 @@ final class MCPServerTests: XCTestCase {
         "add_goals", "AskUserQuestion", "set_output_schema", "schedule_list", "schedule_set",
         "schedule_delete", "schedule_run", "schedule_history",
         "list_acp_agents", "add_acp_agent", "edit_acp_agent", "delete_acp_agent",
+        "profile_list",
     ]
 
     private func toolNames(_ server: MCPServer, _ caller: MCPCaller) -> [String] {
@@ -41,7 +42,7 @@ final class MCPServerTests: XCTestCase {
     func testOperatorToolsListReturnsAllTools() {
         let (server, _) = makeServer()
         let names = toolNames(server, .operator)
-        XCTAssertEqual(names.count, 34)
+        XCTAssertEqual(names.count, 35)
         XCTAssertEqual(Set(names), Self.sessionToolNames.union(Self.operatorToolNames))
         XCTAssertEqual(MCPServer.operatorTools, Self.operatorToolNames)
     }
@@ -50,7 +51,7 @@ final class MCPServerTests: XCTestCase {
     func testSessionToolsListLeavesOutTheOperatorTools() {
         let (server, _) = makeServer()
         let names = toolNames(server, .session("A"))
-        XCTAssertEqual(names.count, 24)
+        XCTAssertEqual(names.count, 25)
         XCTAssertEqual(Set(names), Self.sessionToolNames)
     }
 
@@ -73,7 +74,7 @@ final class MCPServerTests: XCTestCase {
             XCTAssertTrue(reply.text.contains("\(name) is an operator tool"), reply.text)
         }
         XCTAssertEqual(host.sent, [], "nothing was typed into a tab")
-        XCTAssertEqual(toolNames(server, .operator).count, 34)
+        XCTAssertEqual(toolNames(server, .operator).count, 35)
         XCTAssertFalse(try call(server, "list_sessions", [:], .operator).text.contains("sh"),
                        "no bash tab was commissioned")
         XCTAssertTrue(try call(server, "list_sessions", [:], .operator).text.contains("@bob"),

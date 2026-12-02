@@ -18,6 +18,14 @@ struct StatusBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            // The Claude account this tab bills, first: tabs on different profiles otherwise
+            // look the same. Only where a profile applies — a claude tab on this Mac.
+            if session.agentType.isManaged, case .pty = session.backend {
+                chip("person.crop.circle", session.claudeProfile ?? "default")
+                    .help(session.claudeProfile.map { "Runs under the Claude profile \u{201C}\($0)\u{201D} (~/.claude-\($0))" }
+                          ?? "Runs under the default Claude profile (~/.claude)")
+                    .accessibilityIdentifier("status-profile")
+            }
             chip("folder", shortCwd)
             if let branch = session.gitBranch {
                 chip("arrow.triangle.branch", branch)

@@ -236,6 +236,11 @@ final class AppModel: ObservableObject {
         Theme.usesStealthPalette = config.features.stealthTheme
         host.appearance = Theme.appearance(for: themeMode)
         if paletteChanged { host.reapplyColors() }
+        // A re-theme rebuilds the toolbar; in full screen AppKit's gray titlebar background
+        // comes back with it. Once the rebuild has landed, clear it again (no-op when windowed).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            FullScreenTitlebar.clearSystemBackground()
+        }
     }
 
     var preferredColorScheme: ColorScheme? {
@@ -572,6 +577,79 @@ final class AppModel: ObservableObject {
         guard let id else { return nil }
         return ccSwitchProviders.first { $0.id == id }
     }
+
+    // MARK: - Claude account profiles (Settings → Profiles)
+
+    /// The profiles beyond the default one, as Settings → Profiles lists them.
+    var claudeProfiles: [ClaudeProfile] { sessions.claudeProfileStore?.all() ?? [] }
+
+    /// Adds a profile: creates `~/.claude-<slug>` with the shared parts of `~/.claude` linked
+    /// in, lists it, and opens a tab under it in the home folder — a fresh config dir runs
+    /// claude's onboarding, which is where you log that profile into its account. Returns why
+    /// not, or nil on success.
+    func addClaudeProfile(_ slug: String, description: String = "") -> String? {
+        guard let store = sessions.claudeProfileStore else { return "profiles are unavailable" }
+        guard ClaudeProfiles.isValidSlug(slug) else {
+            return "Use lowercase letters, digits and hyphens (not \u{201C}default\u{201D})."
+        }
+        guard !store.all().contains(where: { $0.slug == slug }) else { return "\(slug) already exists." }
+        do {
+            try ClaudeProfiles.provision(slug: slug, defaultHome: sessions.claudeHome)
+            try store.add(slug, description: description.trimmingCharacters(in: .whitespacesAndNewlines))
+        } catch {
+            return String(describing: error)
+        }
+        objectWillChange.send()
+        _ = loginClaudeProfile(slug)
+        return nil
+    }
+
+    /// Opens a tab under `slug` for its login: in the home folder, or — for a profile
+    /// restricted to some folders — in the first of them. Returns why it could not, or nil.
+    @discardableResult
+    func loginClaudeProfile(_ slug: String) -> String? {
+        guard let profile = sessions.claudeProfileStore?.profile(slug) else { return "\(slug) is not a profile" }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if profile.restrictsFolders && profile.allowedFolders.isEmpty {
+            return "Add a folder first: \(slug) is limited to its folders and has none."
+        }
+        let cwd = profile.restrictsFolders
+            ? (profile.allowedFolders.first.map { ($0 as NSString).expandingTildeInPath } ?? home) : home
+        let session = sessions.commission(callsign: "login-\(slug)", cwd: cwd, agentType: agentType,
+                                          claudeProfile: slug)
+        guard session.claudeSessionID != nil else { return "The login tab could not open in \(cwd)." }
+        selectTerminal(session.id)
+        return nil
+    }
+
+    /// Marks the profile new tabs use when none is chosen (nil = the ~/.claude login).
+    func setFallbackClaudeProfile(_ slug: String?) {
+        sessions.claudeProfileStore?.setFallback(slug)
+        objectWillChange.send()
+    }
+
+    func updateClaudeProfile(_ profile: ClaudeProfile) {
+        sessions.claudeProfileStore?.update(profile)
+        objectWillChange.send()
+    }
+
+    /// Saves a profile's description as it is typed — every edit, so closing Settings loses nothing.
+    func setClaudeProfileDescription(_ slug: String, _ text: String) {
+        sessions.claudeProfileStore?.setDescription(slug, text)
+        objectWillChange.send()
+    }
+
+    /// Saves a profile's color (nil = derived from its name); its avatar and tab marks follow.
+    func setClaudeProfileColor(_ slug: String, _ hex: String?) {
+        sessions.claudeProfileStore?.setColor(slug, hex)
+        objectWillChange.send()
+    }
+
+    /// Takes the profile off the list. Its dir and login stay; open tabs keep running on it.
+    func removeClaudeProfile(_ slug: String) {
+        sessions.claudeProfileStore?.remove(slug)
+        objectWillChange.send()
+    }
     /// Launch recipe for a "New Bash": a plain interactive login `zsh` (no `claude`, no
     /// `--session-id` ⇒ no transcript/hooks). Still gets a persistent id and restores on
     /// relaunch via OpenSessionsStore. Spawned via the manager's `executablePath`
@@ -625,12 +703,18 @@ final class AppModel: ObservableObject {
     /// `-probeSheets <dir>`: the Schedules and Settings sheets drawn into PNGs, then closed by
     /// their Close button and by Esc on the real window (see `SheetsProbe.swift`) — writes PASS/FAIL and exits.
     private let probeSheets: String?
+    /// `-probeFullScreen <proofPath>`: the header keeps the surface color in full screen (see
+    /// `FullScreenProbe.swift`) — writes PASS/FAIL and exits.
+    private let probeFullScreen: String?
     /// `-probeGroupsUI <dir>`: the group chat UI (sidebar, window, picker, popover, sheet) drawn
     /// into PNGs from a fixture, dark and light, no claude (see `GroupsProbe.swift`).
     private let probeGroupsUI: String?
     /// `-probeAgentsUI <dir>`: Settings → Agents and ACP tabs drawn into PNGs from a fixture,
     /// dark and light, no agent (see `AgentsProbe.swift`).
     private let probeAgentsUI: String?
+    /// `-probeProfilesUI <dir>`: Settings → Profiles and the profile pill drawn into PNGs from a
+    /// fixture, no claude (see `ProfilesProbe.swift`).
+    private let probeProfilesUI: String?
     private var timer: Timer?
     /// Optional isolation profile (from `ADMIRAL_PROFILE` / `-admiralProfile`). When set, the
     /// tab list and per-tab data (open-sessions restore, appearance, footprint) live in a
@@ -680,8 +764,10 @@ final class AppModel: ObservableObject {
         self.probeTitlebar = argValue("-probeTitlebar")
         self.probeTitlebarTranscript = argValue("-probeTitlebarTranscript")
         self.probeSheets = argValue("-probeSheets")
+        self.probeFullScreen = argValue("-probeFullScreen")
         self.probeGroupsUI = argValue("-probeGroupsUI")
         self.probeAgentsUI = argValue("-probeAgentsUI")
+        self.probeProfilesUI = argValue("-probeProfilesUI")
         let testHome = argValue("-uiTestClaudeHome").map { URL(fileURLWithPath: $0) }
         // Isolation profile: `ADMIRAL_PROFILE` env (primary — a dev instance is launched by
         // direct-exec with the var set) or `-admiralProfile <slug>`. When set, the tab stores
@@ -808,6 +894,8 @@ final class AppModel: ObservableObject {
         // Re-read per commission, like the launch recipe: a Settings → Sessions change
         // applies to the next tab, and restored tabs launch after this line.
         manager.acceptPeerMessages = { launchStore.load().acceptsPeerMessages }
+        // Settings → Profiles, before restore: a restored tab's profile folder rule applies.
+        manager.claudeProfileStore = ClaudeProfileStore(supportDir: manager.supportDir)
         // The `admiral` mod goes into every claude tab; the redaction flag follows the setting.
         // Set before restore, which launches the saved tabs.
         manager.modDir = realRecipe ? AppModel.installMod(supportDir: manager.supportDir) : nil
@@ -840,6 +928,7 @@ final class AppModel: ObservableObject {
         let scheduler = SchedulerService(store: ScheduleStore(base: manager.supportDir), backend: manager,
                                          runConfig: TabRun.Config(turnTimeout: 60 * 60),
                                          providers: { [weak manager] in manager?.providerCatalog() ?? [] })
+        scheduler.profiles = { [weak manager] in manager?.claudeProfileStore?.all() ?? [] }
         self.scheduler = scheduler
         bridge.scheduler = scheduler
 
@@ -889,7 +978,12 @@ final class AppModel: ObservableObject {
 
     /// Presents the Settings window (Governance hooks + policy live here).
     @Published var showSettings = false
-    func openSettings() { showSettings = true }
+    /// The section Settings opens on: Appearance from the menu, Profiles from the New form.
+    var settingsSection: SettingsWindow.SettingsSection = .appearance
+    func openSettings(_ section: SettingsWindow.SettingsSection = .appearance) {
+        settingsSection = section
+        showSettings = true
+    }
 
     func openSchedules() {
         refreshCCSwitchProviders()
@@ -913,10 +1007,15 @@ final class AppModel: ObservableObject {
             return
         }
         let provider = try? CCSwitchCatalog.resolve(schedule.provider, from: sessions.providerCatalog).get()
+        // The run's transcript sits under the profile it actually ran on — for a schedule with
+        // no profile, whichever was the fallback then — so look for it before resolving afresh.
+        let candidates: [String?] = [nil] + claudeProfiles.map(\.slug)
+        let ranOn = candidates.first { sessions.hasTranscript(sessionID: sid, cwd: schedule.cwd, profile: $0) }
+        let profile = ranOn ?? ClaudeProfiles.resolve(schedule.profile, cwd: schedule.cwd, among: claudeProfiles)
         let session = sessions.commission(
             callsign: run.callsign ?? schedule.name, cwd: schedule.cwd, sessionID: sid,
-            resume: sessions.hasTranscript(sessionID: sid, cwd: schedule.cwd),
-            scratch: schedule.scratch, provider: provider ?? nil)
+            resume: ranOn != nil,
+            scratch: schedule.scratch, provider: provider ?? nil, claudeProfile: profile)
         sessions.selectedID = session.id
     }
 
@@ -1233,6 +1332,10 @@ final class AppModel: ObservableObject {
             runTitlebarProbe(proof: proofPath, transcript: probeTitlebarTranscript)
             return
         }
+        if let proofPath = probeFullScreen {
+            runFullScreenProbe(proof: proofPath)
+            return
+        }
         // Sheets probe: same place, for the same reason — and with no scheduler lock taken, its
         // seeded schedules never fire.
         if let dir = probeSheets {
@@ -1247,6 +1350,10 @@ final class AppModel: ObservableObject {
         // Agents UI probe: same place — fixture ACP tabs with no agent, no bridge, no restore.
         if let dir = probeAgentsUI {
             runAgentsUIProbe(dir: dir)
+            return
+        }
+        if let dir = probeProfilesUI {
+            runProfilesUIProbe(dir: dir)
             return
         }
 
@@ -1342,7 +1449,8 @@ final class AppModel: ObservableObject {
                     callsign: record.callsign, cwd: record.cwd, agentType: recipe,
                     sessionID: record.sessionID, resume: canResume, teamName: record.teamName,
                     provider: record.isBash ? nil
-                        : record.providerID.flatMap { id in ccSwitchProviders.first { $0.id == id } }
+                        : record.providerID.flatMap { id in ccSwitchProviders.first { $0.id == id } },
+                    claudeProfile: record.claudeProfile
                 )
                 // Bash: re-run an allowlisted TUI (basename only) once the login shell is up.
                 if record.isBash,
@@ -1511,7 +1619,8 @@ final class AppModel: ObservableObject {
     /// Commission from the New… form: explicit name and folder. The active
     /// `newSessionMode` picks the recipe — a `claude` session ("New Session") or a
     /// plain `zsh` login shell ("New Bash").
-    func newSession(name: String, cwd: String, provider: CCSwitchProvider? = nil, scratch: Bool = false) {
+    func newSession(name: String, cwd: String, provider: CCSwitchProvider? = nil, scratch: Bool = false,
+                    claudeProfile: String? = nil) {
         let agentName = name.trimmingCharacters(in: .whitespaces)
         let isBash = newSessionMode == .bash
         let session = sessions.commission(
@@ -1521,8 +1630,10 @@ final class AppModel: ObservableObject {
             scratch: scratch,
             // A plain shell has no `--settings` file to carry one, so the form offers the
             // box only for a claude session.
-            provider: isBash ? nil : provider
+            provider: isBash ? nil : provider,
+            claudeProfile: isBash ? nil : claudeProfile
         )
+        guard session.claudeSessionID != nil else { return }  // refused (a profile's folder rule)
         // The user named this session explicitly — lock it as the custom name so claude's
         // AI-generated transcript title can't overwrite it (and it persists across relaunch).
         if !agentName.isEmpty { sessions.rename(session.id, to: agentName) }

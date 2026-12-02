@@ -40,6 +40,10 @@ public struct AgentSession: Identifiable, Sendable, Hashable {
     /// That provider's display name, for the sidebar badge — otherwise a tab on Kimi looks
     /// exactly like a tab on Opus.
     public var providerName: String?
+    /// The Claude account profile this tab's claude runs under (`ClaudeProfiles` slug, its
+    /// `CLAUDE_CONFIG_DIR`), or nil for the default profile: `~/.claude` and today's login.
+    /// Fixed at launch; restore, reload and fork keep it.
+    public var claudeProfile: String? = nil
     /// This tab's claude was launched with `crossSessionInbound: "accept"` (Settings →
     /// Sessions), so a message on its messaging socket is delivered instead of held. Fixed at
     /// launch, like the rest of the `--settings` file: flipping the setting changes new tabs

@@ -113,6 +113,8 @@ APP=App/build/Build/Products/Debug/Admiral.app/Contents/MacOS/Admiral
 "$APP" -probeSurface /tmp/proof.txt      # the terminal is themed for OUR appearance, not the system's
 "$APP" -probeFileDrop /tmp/proof.txt     # a Finder file drop types iTerm2's escaped paths, bracketed
 ADMIRAL_DEMO=1 "$APP" -probeTitlebar ~/admiral-test/proof -probeTitlebarTranscript <jsonl>   # the header drags the window
+open -n -W --env ADMIRAL_DEMO=1 --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
+  --args -probeFullScreen <proof>   # in full screen the header keeps the pane color (stealthTheme in <tmp>/config.json for Stealth)
 "$APP" -probeSchedule ~/admiral-test -probeScheduleProof <file>   # a cron run + a schema run vs a real claude (isolated)
 "$APP" -probeSchedulesUI <dir>    # the real sidebar + Schedules sheet drawn to PNGs, dark and light (isolated, no claude)
 open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
@@ -122,6 +124,8 @@ open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/bu
 open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
   --args -probeAgentsUI <dir>     # Settings → Agents (This Mac/Elsewhere, starting options, rename/delete blocked, API warning),
                                   # ACP tabs, composer (chips, / menu, hint, @ list), tool cards + live output; fixtures to PNGs, dark+light, no agent
+open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
+  --args -probeProfilesUI <dir>   # Settings → Profiles (folder restriction on/off/empty) + the profile pill; fixtures to PNGs, no claude, no ~/.claude-*
 ```
 
 `-probeTitlebar` guards a **silent** regression: the header looks right, its buttons work, and
@@ -397,6 +401,30 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   atomic-append touched log). A golden that cannot fail is worse than no golden — and verify the
   mutation actually *compiled*, because a build failure produces no test output and looks
   exactly like a pass.
+
+## UI quality — professional, never "it works"
+
+Every screen ships at the polish of macOS System Settings. The maintainer rejects UI that only puts the
+controls on the page. A Settings pane that stacks a text field over a checkbox and a few
+buttons is not done.
+
+- **Shape:** a list of the things on the left or top, and a detail panel for the selected one.
+  Group rows in bordered, inset lists with dividers and `+`/`−` controls in the list footer,
+  as System Settings does. Don't stack loose cards.
+- **State, not just knobs:** show what is true right now. That means who an account is signed
+  in as, how many folders a rule allows, and whether something is on. Every list needs an
+  empty state that says what to do next.
+- **Hierarchy:** one title per panel, labelled rows with values aligned in a column, secondary
+  text in `Theme.secondaryText`, and monospaced type only for paths and commands. Put
+  destructive actions last, behind a confirmation (`ConfirmDeleteSheet`).
+- **Reuse before inventing:** `SettingsCard`, `sheetCard()`, `ConfirmDeleteSheet`,
+  `Theme.rowSelection`/`chipBackground`, and the Agents pane's list-plus-form are the house
+  style.
+- **Every entry point:** a new per-tab option appears wherever a tab is made. That covers the
+  New form (always visible, defaulted, not hidden until data exists), schedules, MCP
+  `commission`, restore, reload and fork.
+- **Look before you say done:** render every new or changed surface with a probe, in dark and
+  light, and open the PNGs. Fix spacing, alignment and truncation before you report.
 
 ## Code design review (practice)
 

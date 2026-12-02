@@ -1,0 +1,133 @@
+import SwiftUI
+import AdmiralCore
+
+/// A Claude account profile's color: the one picked in Settings → Profiles, else one derived
+/// from its name, from the same swatches the tab avatar editor offers. The default (`~/.claude`)
+/// login takes the accent. One place, so the Settings avatar, the New form, the schedule editor
+/// and the sidebar dot always agree.
+enum ProfileColor {
+    /// The tab avatar editor's swatches less gray, which reads as "disabled" on a dot.
+    static let swatches: [String] = AvatarEditorPopover.swatches.filter { $0 != "#8E8E93" }
+
+    static func color(slug: String?, hex: String?) -> Color {
+        if let hex, let picked = Color(hexString: hex) { return picked }
+        guard let slug else { return Theme.accent }
+        let sum = slug.unicodeScalars.reduce(0) { $0 &+ Int($1.value) }
+        return Color(hexString: swatches[sum % swatches.count]) ?? Theme.accent
+    }
+
+    static func color(of profile: ClaudeProfile) -> Color { color(slug: profile.slug, hex: profile.colorHex) }
+}
+
+/// A round "any color" swatch the size of its neighbours: a hue ring around the current color,
+/// ringed when the current color is a custom one. Click opens the system color panel; each
+/// change there is handed to `pick`. (The system ColorPicker draws as a wide capsule that
+/// ignores its frame, so it can't sit in a row of round swatches.)
+struct CustomColorSwatch: View {
+    let current: Color
+    let isCustom: Bool
+    var diameter: CGFloat = 20
+    let pick: (Color) -> Void
+    @StateObject private var panel = ColorPanelTarget()
+
+    var body: some View {
+        Button {
+            panel.open(with: current, pick: pick)
+        } label: {
+            Circle()
+                .strokeBorder(AngularGradient(colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red],
+                                              center: .center), lineWidth: 3)
+                .background(Circle().fill(isCustom ? current : Color.clear).padding(4))
+                .frame(width: diameter, height: diameter)
+                .overlay(Circle().strokeBorder(Theme.primaryText.opacity(isCustom ? 0.65 : 0), lineWidth: 2)
+                    .padding(-3))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Points the shared NSColorPanel at one picker while it is in use.
+@MainActor
+final class ColorPanelTarget: NSObject, ObservableObject {
+    private var pick: ((Color) -> Void)?
+
+    func open(with color: Color, pick: @escaping (Color) -> Void) {
+        self.pick = pick
+        let panel = NSColorPanel.shared
+        panel.showsAlpha = false
+        panel.setTarget(self)
+        panel.setAction(#selector(changed(_:)))
+        panel.color = NSColor(color)
+        panel.orderFront(nil)
+    }
+
+    @objc private func changed(_ sender: NSColorPanel) {
+        pick?(Color(nsColor: sender.color))
+    }
+}
+
+/// The mark on a tab's avatar that says it runs under a non-default profile: the tile's
+/// top-left corner is cut off along a diagonal, and the cut-off slice, 1 pt apart, is drawn in
+/// the profile's color. The gap is transparent, so it reads on a selected row as on any other.
+/// A tab on the default login keeps its whole tile.
+struct ProfileCornerMark: ViewModifier {
+    @EnvironmentObject private var model: AppModel
+    let slug: String?
+    let size: CGFloat
+    var gap: CGFloat = 1
+
+    func body(content: Content) -> some View {
+        if let slug {
+            let profile = model.claudeProfiles.first { $0.slug == slug }
+            let leg = (size * 0.44).rounded()
+            let tile = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            ZStack {
+                // A perpendicular gap of `gap` moves the diagonal's intercepts by gap·√2.
+                content.mask(CornerRemainder(leg: leg + gap * 2.squareRoot()))
+                tile.fill(ProfileColor.color(slug: slug, hex: profile?.colorHex))
+                    .frame(width: size, height: size)
+                    .clipShape(CornerSlice(leg: leg))
+            }
+            .help("Runs under the \(slug) profile")
+            .accessibilityIdentifier("session-profile-mark")
+        } else {
+            content
+        }
+    }
+}
+
+/// The triangle at the top-left corner with both legs `leg` long.
+struct CornerSlice: Shape {
+    let leg: CGFloat
+    func path(in rect: CGRect) -> Path {
+        Path { p in
+            p.move(to: rect.origin)
+            p.addLine(to: CGPoint(x: rect.minX + leg, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + leg))
+            p.closeSubpath()
+        }
+    }
+}
+
+/// The rect less that triangle.
+struct CornerRemainder: Shape {
+    let leg: CGFloat
+    func path(in rect: CGRect) -> Path {
+        Path { p in
+            p.move(to: CGPoint(x: rect.minX + leg, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + leg))
+            p.closeSubpath()
+        }
+    }
+}
+
+extension View {
+    /// Cuts the profile's corner into a tab's avatar tile of side `size` (nothing for nil).
+    func profileCornerMark(_ slug: String?, size: CGFloat) -> some View {
+        modifier(ProfileCornerMark(slug: slug, size: size))
+    }
+}

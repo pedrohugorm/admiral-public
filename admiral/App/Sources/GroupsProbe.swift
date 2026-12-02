@@ -187,6 +187,9 @@ extension AppModel {
             var tab = AgentSession(callsign: name, cwd: cwd, claudeSessionID: UUID().uuidString.lowercased(),
                                    status: status, avatarColorHex: color, avatarSymbol: symbol)
             if let (repos, tickets) = footprint[name] { tab.touchedRepos = repos; tab.tickets = tickets }
+            // api-fix runs under another Claude profile: its avatar carries the corner cut in
+            // every group surface (messages, members, picker, tiles); the rest are whole.
+            if name == "api-fix" { tab.claudeProfile = "work" }
             sessions.register(tab, handle: nil)
             tabs[name] = tab
         }
