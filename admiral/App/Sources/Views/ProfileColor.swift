@@ -125,12 +125,49 @@ struct CornerRemainder: Shape {
     }
 }
 
-/// The tab needs the user: an amber "!" badge over the tile's bottom-right corner. The tile is
-/// cut away in a ring around it instead of the badge carrying a ring of the background color,
-/// so it reads on any row — selected, hovered, sidebar or sheet.
+/// What a tab's avatar carries in its bottom-right corner.
+enum TabBadge {
+    /// The tab needs the user: an amber "!".
+    case attention
+    /// The tab went to sleep after inactivity: a blue "zZ".
+    case asleep
+
+    init?(session: AgentSession) {
+        if session.asleep { self = .asleep } else if session.needsAttention { self = .attention } else { return nil }
+    }
+}
+
+/// A `TabBadge` over the tile's bottom-right corner. The tile is cut away in a ring around it
+/// instead of the badge carrying a ring of the background color, so it reads on any row —
+/// selected, hovered, sidebar or sheet.
 struct AttentionBadge: ViewModifier {
     let size: CGFloat
+    var kind: TabBadge = .attention
     static let amber = Color(red: 1.0, green: 0.62, blue: 0.0)
+    static let sleepBlue = Color(red: 0.45, green: 0.55, blue: 0.95)
+
+    @ViewBuilder
+    private func face(_ d: CGFloat) -> some View {
+        switch kind {
+        case .attention:
+            ZStack {
+                Circle().fill(Self.amber)
+                Text("!").font(.system(size: d * 0.72, weight: .heavy))
+                    .foregroundStyle(.black.opacity(0.85))
+            }
+        case .asleep:
+            ZStack {
+                Circle().fill(Self.sleepBlue)
+                HStack(alignment: .bottom, spacing: -d * 0.04) {
+                    Text("z").font(.system(size: d * 0.42, weight: .heavy, design: .rounded)).offset(y: d * 0.06)
+                    Text("Z").font(.system(size: d * 0.56, weight: .heavy, design: .rounded)).offset(y: -d * 0.06)
+                }
+                .foregroundStyle(.white)
+            }
+        }
+    }
+
+    private var label: String { kind == .asleep ? "Asleep" : "Needs you" }
 
     func body(content: Content) -> some View {
         let d = (size * 0.5).rounded()
@@ -148,26 +185,22 @@ struct AttentionBadge: ViewModifier {
                     .compositingGroup()
             }
             .overlay(alignment: .topLeading) {
-                ZStack {
-                    Circle().fill(Self.amber)
-                    Text("!").font(.system(size: d * 0.72, weight: .heavy))
-                        .foregroundStyle(.black.opacity(0.85))
-                }
+                face(d)
                 .frame(width: d, height: d)
                 .position(center)
-                .help("Needs you")
+                .help(label)
                 .accessibilityElement()
-                .accessibilityLabel("Needs you")
-                .accessibilityIdentifier("session-attention-badge")
+                .accessibilityLabel(label)
+                .accessibilityIdentifier(kind == .asleep ? "session-asleep-badge" : "session-attention-badge")
             }
     }
 }
 
 extension View {
-    /// Badges a tab's avatar tile of side `size` when it needs the user (nothing when false).
+    /// Badges a tab's avatar tile of side `size` with `badge` (nothing for nil).
     @ViewBuilder
-    func attentionBadge(_ on: Bool, size: CGFloat) -> some View {
-        if on { modifier(AttentionBadge(size: size)) } else { self }
+    func tabBadge(_ badge: TabBadge?, size: CGFloat) -> some View {
+        if let badge { modifier(AttentionBadge(size: size, kind: badge)) } else { self }
     }
 
     /// Cuts the profile's corner into a tab's avatar tile of side `size` (nothing for nil).

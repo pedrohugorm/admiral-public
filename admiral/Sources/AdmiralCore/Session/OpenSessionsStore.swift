@@ -25,6 +25,9 @@ public struct OpenSessionRecord: Codable, Equatable, Sendable {
     /// That agent's own session id (`session/new`), what a restore resumes or loads. `sessionID`
     /// stays the local id every piece of Admiral state is keyed by.
     public var acpSessionID: String?
+    /// The tab was asleep (`AgentSession.asleep`) when last written: a restore brings it back
+    /// asleep, with no process, until the user wakes it. Absent in older records = awake.
+    public var asleep: Bool?
 
     public init(
         cwd: String, sessionID: String, callsign: String, teamName: String? = nil,

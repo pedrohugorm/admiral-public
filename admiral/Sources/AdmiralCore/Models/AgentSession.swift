@@ -89,6 +89,10 @@ public struct AgentSession: Identifiable, Sendable, Hashable {
     /// not attended to it since. Drives the avatar's attention badge. Ephemeral; raised by
     /// `SessionManager.raiseAttention`, cleared on selection and on the user's input.
     public var needsAttention: Bool = false
+    /// The tab went to sleep after inactivity (`TabSleepPolicy`): its claude was stopped to
+    /// free memory and nothing runs until `SessionManager.awake` resumes the conversation.
+    /// Persisted in the restore record, so a relaunch keeps it asleep instead of spawning it.
+    public var asleep: Bool = false
     /// Scratch tab (API-created, or asked for on MCP `commission` / the New form): rendered
     /// mini at the bottom of the sidebar, skipped by keyboard navigation and reorder, never
     /// persisted for restore, and reaped once idle with no open goals.

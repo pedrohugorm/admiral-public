@@ -522,6 +522,28 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.removeObject(forKey: Self.legacyTempTabIdleMinutesKey)
         }
     }
+    /// Hours a tab may sit inactive before it goes to sleep (Settings → Sessions): its claude
+    /// is stopped and the tab waits for Awake. Never below `TabSleepPolicy.minimumHours`; the
+    /// sleep sweep re-reads it each tick.
+    static let tabSleepHoursKey = "admiral.tabSleepHours"
+    static var storedTabSleepHours: Int {
+        max(UserDefaults.standard.object(forKey: tabSleepHoursKey) as? Int ?? TabSleepPolicy.defaultHours,
+            TabSleepPolicy.minimumHours)
+    }
+    @Published var tabSleepHours: Int = AppModel.storedTabSleepHours {
+        didSet {
+            if tabSleepHours < TabSleepPolicy.minimumHours { tabSleepHours = TabSleepPolicy.minimumHours; return }
+            UserDefaults.standard.set(tabSleepHours, forKey: Self.tabSleepHoursKey)
+        }
+    }
+
+    /// Wake a sleeping tab: its claude resumes the same conversation (`SessionManager.awake`).
+    func awake(_ id: UUID) {
+        if sessions.awake(id) == nil {
+            NSLog("Admiral: tab %@ could not wake (its profile no longer allows the folder?)", id.uuidString)
+        }
+    }
+
     /// Off = scratch tabs are never closed automatically (Settings → Bridge & API).
     static let scratchAutoCloseKey = "admiral.scratchAutoClose"
     @Published var scratchAutoClose: Bool =
@@ -891,6 +913,8 @@ final class AppModel: ObservableObject {
         )
         self.host = host
         self.sessions = manager
+        // Re-read each sweep (Settings → Sessions), clamped to the one-hour floor.
+        manager.sleepThresholdProvider = { TabSleepPolicy.threshold(hours: Double(AppModel.storedTabSleepHours)) }
         // Re-read per commission, like the launch recipe: a Settings → Sessions change
         // applies to the next tab, and restored tabs launch after this line.
         manager.acceptPeerMessages = { launchStore.load().acceptsPeerMessages }
@@ -1448,6 +1472,15 @@ final class AppModel: ObservableObject {
                 case let .pty(resume):
                     canResume = resume
                 }
+                // The tab's last real activity, read before anything spawns: a restart must not
+                // reset its idle clock. One already past the sleep threshold comes back asleep
+                // instead of starting a claude only to stop it a tick later — as does one that
+                // was asleep at quit. Nothing spawns for either until Awake.
+                let (lastActivity, restoresAsleep) = sessions.restoreSleepPlan(for: record)
+                if restoresAsleep {
+                    sessions.restoreAsleep(record, agentType: agentType)
+                    continue
+                }
                 // Bash tabs reopen as zsh; Claude tabs --resume when a transcript exists
                 // (empty Claude sessions recreate at the SAME id so they reopen cleanly).
                 let recipe: AgentType = record.isBash ? bashAgentType : agentType
@@ -1458,6 +1491,7 @@ final class AppModel: ObservableObject {
                         : record.providerID.flatMap { id in ccSwitchProviders.first { $0.id == id } },
                     claudeProfile: record.claudeProfile
                 )
+                sessions.seedActivity(session.id, at: lastActivity)
                 // Bash: re-run an allowlisted TUI (basename only) once the login shell is up.
                 if record.isBash,
                    let cmd = record.restoreCommand?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1821,6 +1855,7 @@ final class AppModel: ObservableObject {
     private func tick() {
         sessions.refreshStatuses()
         if scratchAutoClose { sessions.reapIdleScratchTabs() }
+        sessions.sleepIdleTabs()
         watchdog.tick()
         // After the watchdog: it may have just injected, which wakes the shared idle clock
         // and defers this nudge a cycle — one nudge per session per tick.

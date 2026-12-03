@@ -15,7 +15,9 @@ struct DetailView: View {
             // Only this region swaps between Chat and Terminal (⌘J); the status bar below is
             // shared by both. The terminal keeps running in Chat mode — the host retains its view.
             VStack(spacing: 0) {
-                if model.viewMode(for: session) == .chat {
+                if session.asleep {
+                    AsleepPanel(session: session) { model.awake(session.id) }
+                } else if model.viewMode(for: session) == .chat {
                     ChatView(session: session)
                         .id(session.id)   // fresh paging state per tab; switching frees the pages
                 } else {

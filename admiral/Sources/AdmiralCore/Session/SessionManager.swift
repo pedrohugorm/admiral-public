@@ -854,6 +854,75 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    /// Seconds a tab may sit inactive before `sleepIdleTabs` puts it to sleep. Re-read at every
+    /// sweep, so a Settings → Sessions edit applies live; the app sets it from the setting.
+    public var sleepThresholdProvider: () -> TimeInterval = {
+        TabSleepPolicy.threshold(hours: Double(TabSleepPolicy.defaultHours))
+    }
+
+    /// Put to sleep every tab `TabSleepPolicy` picks (inactive for the threshold, not working,
+    /// not waiting on the user, no open goals). Called on the app tick; `now` is injectable.
+    public func sleepIdleTabs(now: Date = Date()) {
+        let goals = GoalsStore(base: supportDir)
+        let withOpenGoals = Set(sessions.filter { s in
+            guard TabSleepPolicy.canSleep(s), let sid = s.claudeSessionID else { return false }
+            return goals.goals(forSession: sid)?.outstanding.isEmpty == false
+        }.map(\.id))
+        for id in TabSleepPolicy.sleepable(
+            sessions: sessions, selectedID: selectedID, withOpenGoals: withOpenGoals,
+            now: now, threshold: sleepThresholdProvider()
+        ) {
+            sleep(id)
+        }
+    }
+
+    /// Stop a tab's claude (its whole process group) and mark it asleep. The tab keeps its slot,
+    /// name, look, chat and every persisted store; the restore record says asleep, so a
+    /// relaunch brings it back asleep instead of spawning it.
+    public func sleep(_ id: UUID) {
+        guard let s = sessions.first(where: { $0.id == id }), TabSleepPolicy.canSleep(s), !s.asleep else { return }
+        drivers[id]?.terminate()
+        drivers[id] = nil
+        claudePIDResolved.remove(id)
+        update(id) {
+            $0.asleep = true
+            $0.status = .shell
+            $0.claudePID = nil
+        }
+        if let slept = sessions.first(where: { $0.id == id }) { persistRecord(of: slept) }
+    }
+
+    /// Wake a sleeping tab: relaunch its claude with `--resume` at the same session id, in the
+    /// same slot (`reload`). Returns the awake tab, or nil when it was not asleep or could not
+    /// relaunch (its profile no longer allows the folder) — then it stays asleep.
+    @discardableResult
+    public func awake(_ id: UUID) -> AgentSession? {
+        guard sessions.first(where: { $0.id == id })?.asleep == true else { return nil }
+        guard let fresh = reload(id) else { return nil }
+        update(fresh.id) { $0.lastActivityAt = Date() }
+        return fresh
+    }
+
+    /// Bring back a tab that was asleep at quit, still asleep: no process, its saved look, and
+    /// the same restore record. `agentType` is the recipe `awake` will relaunch it with.
+    @discardableResult
+    public func restoreAsleep(_ record: OpenSessionRecord, agentType: AgentType) -> AgentSession {
+        let appearance = appearanceStore.appearance(forSession: record.sessionID)
+        let teamName = record.teamName?.trimmingCharacters(in: .whitespaces)
+        var session = AgentSession(
+            callsign: Self.resolvedCallsign(record.callsign, cwd: record.cwd), agentType: agentType,
+            cwd: record.cwd, teamName: (teamName?.isEmpty ?? true) ? nil : teamName,
+            claudeSessionID: record.sessionID, status: .shell,
+            customName: appearance.name, avatarColorHex: appearance.colorHex,
+            avatarSymbol: appearance.symbol, providerID: record.providerID)
+        session.claudeProfile = record.claudeProfile
+        session.asleep = true
+        session.touchedRepos = touchedReposStore.repos(forSession: record.sessionID)
+        install(session, driver: nil)
+        persistRecord(of: session)   // one restored asleep for being overdue is now saved asleep
+        return session
+    }
+
     /// Reorder: move a session to just before another (drag-to-reorder in the list).
     /// Persists the new order so it survives relaunch.
     public func move(_ id: UUID, before targetID: UUID) {
@@ -952,6 +1021,7 @@ public final class SessionManager: ObservableObject {
             cwd: s.cwd, sessionID: sid, callsign: s.callsign, teamName: s.teamName,
             providerID: s.providerID, agentTypeID: s.agentType.id)
         record.claudeProfile = s.claudeProfile
+        record.asleep = s.asleep ? true : nil
         if case let .acp(agentName) = s.backend {
             guard let acpSessionID = s.acpSessionID else { return }
             record.acpAgentName = agentName
@@ -1310,16 +1380,19 @@ public final class SessionManager: ObservableObject {
             if let cur = bySession[sid], (cur.updatedAt ?? 0) >= (f.updatedAt ?? 0) { continue }
             bySession[sid] = f
         }
-        for session in sessions where session.backend.readsClaudeFiles {
+        // A sleeping tab has no claude: a session file it left behind must not wake its status.
+        for session in sessions where session.backend.readsClaudeFiles && !session.asleep {
             let status: String?
             if let sid = session.claudeSessionID, let file = bySession[sid] {
                 status = file.status
-                // `updatedAt` advancing = claude produced output or changed state.
-                // Stamp it as activity for the scratch-tab idle clock.
+                // `updatedAt` advancing while claude works (or as a turn ends) is activity, for
+                // the scratch-tab and sleep idle clocks. A write while idle is not: claude writes
+                // its file once as it starts, and counting that reset every restored tab's clock.
                 if let updated = file.updatedAt, updated != session.lastFileUpdatedAt {
+                    let working = Self.countsAsActivity(fileStatus: file.status, was: session.status)
                     update(session.id) {
                         $0.lastFileUpdatedAt = updated
-                        $0.lastActivityAt = Date()
+                        if working { $0.lastActivityAt = Date() }
                     }
                 }
                 // Claude renamed itself (`/rename`, or a peer's control frame). The registry
@@ -1339,6 +1412,42 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    /// Whether a session-file write is activity: anything but an idle write, or the idle write
+    /// that ends a turn (the tab was busy). Claude's startup write after a launch or resume is
+    /// idle with no turn before it, so it leaves the idle clock alone.
+    nonisolated static func countsAsActivity(fileStatus: String?, was: SessionStatus) -> Bool {
+        fileStatus != "idle" || was == .busy
+    }
+
+    /// When this session's transcript was last written — its last real activity, read before a
+    /// restore spawns anything. Nil when it has none (a session that never had a turn).
+    public func transcriptModified(sessionID: String, cwd: String, profile: String? = nil) -> Date? {
+        let path = claudeHome(profile: profile).appendingPathComponent("projects")
+            .appendingPathComponent(TranscriptLocator.encodeProjectDir(cwd))
+            .appendingPathComponent("\(sessionID).jsonl")
+        return (try? FileManager.default.attributesOfItem(atPath: path.path))?[.modificationDate] as? Date
+    }
+
+    /// How a saved tab comes back across a restart: its last real activity (the transcript's
+    /// last write, for `seedActivity`), and whether it comes back asleep — it was asleep at quit,
+    /// or it has been inactive past the sleep threshold, so no claude is started only to be
+    /// stopped a tick later. Bash tabs never sleep and carry no stamp.
+    public func restoreSleepPlan(for record: OpenSessionRecord, now: Date = Date()) -> (lastActivity: Date?, asleep: Bool) {
+        guard !record.isBash, record.acpAgentName == nil else { return (nil, false) }
+        let last = transcriptModified(sessionID: record.sessionID, cwd: record.cwd, profile: record.claudeProfile)
+        let overdue = last.map { now.timeIntervalSince($0) >= sleepThresholdProvider() } ?? false
+        return (last, record.asleep == true || overdue)
+    }
+
+    /// Carry a restored tab's idle clock over the restart: its last activity is `date` (from
+    /// `transcriptModified`), not the launch. Never moves the clock forward past what it has.
+    public func seedActivity(_ id: UUID, at date: Date?) {
+        guard let date else { return }
+        update(id) { s in
+            if s.lastActivityAt.map({ $0 < date }) ?? true { s.lastActivityAt = date }
+        }
+    }
+
     /// A tab's new live status, from its session file (PTY) or its controller (ACP).
     func applyStatus(_ new: SessionStatus, to id: UUID) {
         update(id) { s in
@@ -1351,6 +1460,27 @@ public final class SessionManager: ObservableObject {
             }
             s.status = new
         }
+    }
+
+    /// How a message to a woken tab waits for its claude and confirms it landed (`TabRun`).
+    public var wakeDeliveryConfig = TabRun.Config()
+    /// The latest wake delivery, so tests can await it.
+    public private(set) var lastWakeDelivery: Task<Bool, Never>?
+
+    /// Wake a sleeping tab to deliver `prompt` (a hail, an inject): Awake now, then type the
+    /// prompt once the resumed claude has booted, re-typing until its transcript shows it —
+    /// keys typed into a claude still starting are dropped (`TabRun.deliver`). Returns the woken
+    /// tab, or nil when it was not asleep or could not wake — then nothing is sent.
+    @discardableResult
+    public func wake(_ id: UUID, toDeliver prompt: TerminalPrompt) -> AgentSession? {
+        guard let woke = awake(id) else { return nil }
+        let path = transcriptPath(tabID: woke.id) ?? ""
+        let baseline = (try? Data(contentsOf: URL(fileURLWithPath: path))).map { TurnCapture.userTexts(in: $0).count } ?? 0
+        let run = TabRun(backend: self, config: wakeDeliveryConfig)
+        lastWakeDelivery = Task { @MainActor in
+            await run.deliver(prompt.text, tabID: woke.id, path: path, baselineUserCount: baseline)
+        }
+        return woke
     }
 
     /// Re-resolve a session's current git branch — for the session cwd AND every repo in its

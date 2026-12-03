@@ -148,6 +148,30 @@ extension AppModel {
             await draw("dock-plain", Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 256, height: 256),
                        NSSize(width: 256, height: 256), dark: true)
 
+            // Tab sleep: a sleeping tab (zZ, faded) beside one that needs you and one awake, the
+            // panel a sleeping tab shows, and Settings → Sessions with the hours field.
+            var sleeping = namedDefault; sleeping.asleep = true
+            let sleepRows = [askingTeam, sleeping, namedPersonal]
+            func sleepSidebar(collapsed: Bool) -> some View {
+                VStack(spacing: 0) {
+                    ForEach(Array(sleepRows.enumerated()), id: \.offset) { i, s in
+                        SessionRow(session: s, collapsed: collapsed, selected: i == 2)
+                    }
+                }
+                .padding(.vertical, 8)
+                .frame(width: collapsed ? 56 : 240)
+                .background(Theme.sidebarBackground)
+            }
+            for dark in [true, false] {
+                await draw("sidebar-asleep", sleepSidebar(collapsed: false), NSSize(width: 240, height: 124), dark: dark)
+                await draw("sidebar-asleep-rail", sleepSidebar(collapsed: true), NSSize(width: 56, height: 124), dark: dark)
+                await draw("asleep-panel", AsleepPanel(session: sleeping) {}, NSSize(width: 640, height: 400), dark: dark)
+                await draw("settings-sessions-sleep",
+                           SessionLaunchView(store: self.launchOptionsStore, bashRestoreStore: self.bashRestoreStore)
+                               .frame(width: 600).background(Theme.surface),
+                           NSSize(width: 600, height: 560), dark: dark)
+            }
+
             // team marked as used when none is chosen: Settings says so, and the New form opened
             // on one of its folders preselects it with no pick.
             store.setFallback("team")
@@ -183,11 +207,28 @@ extension AppModel {
             } else {
                 check("Dock tile follows the tabs", false, "no tab to flag")
             }
+
+            // Sleep and Awake on the live tab: its process goes and comes back at the same id.
+            var awakeID = made?.id
+            if let made, let sid = made.claudeSessionID {
+                self.sessions.selectedID = nil
+                self.sessions.sleepIdleTabs(now: Date().addingTimeInterval(
+                    TabSleepPolicy.threshold(hours: Double(self.tabSleepHours)) + 1))
+                let slept = self.sessions.sessions.first { $0.id == made.id }
+                check("an inactive tab sleeps", slept?.asleep == true && self.sessions.handle(for: made.id) == nil,
+                      "asleep=\(slept?.asleep ?? false) process=\(self.sessions.handle(for: made.id) != nil)")
+                self.awake(made.id)
+                let woke = self.sessions.sessions.first { $0.claudeSessionID == sid }
+                awakeID = woke?.id
+                check("Awake relaunches the same session", woke?.asleep == false
+                      && woke.map { self.sessions.handle(for: $0.id) != nil } == true,
+                      "asleep=\(woke?.asleep.description ?? "gone") sid=\(sid)")
+            }
             let refusedBefore = self.sessions.sessions.count
             self.newSession(name: "probe-refused", cwd: "/tmp", claudeProfile: "team")
             check("a folder outside the profile's list opens no tab", self.sessions.sessions.count == refusedBefore,
                   "\(self.sessions.sessions.count) tabs")
-            if let made { self.sessions.delete(made.id) }
+            if let awakeID { self.sessions.delete(awakeID) }
 
             check("account read from the profile's own config",
                   ClaudeProfiles.account(slug: "team", defaultHome: home)?.email == "me@team.example", "team")

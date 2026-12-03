@@ -234,11 +234,22 @@ public final class BridgeCore {
                      needsReply: Bool = false, inReplyTo: String? = nil) -> BridgeResult {
         guard let sender = manager.session(forToken: fromToken) else { return .failure("error: unknown sender") }
         guard let target = manager.session(forCallsign: to) else { return .failure("no station @\(to)") }
+        let msgID = needsReply ? idGenerator() : nil
+        // A sleeping tab is woken for a hail: its claude resumes, and the hail is typed once it is up.
+        if target.asleep {
+            let prompt = Self.prompt(from: sender.displayTitle, body: body, replyTo: msgID)
+            guard manager.wake(target.id, toDeliver: prompt) != nil else {
+                return .failure("not delivered: @\(target.displayTitle) is asleep and could not be woken")
+            }
+            if let inReplyTo { inbox.markAnswered(inReplyTo) }
+            if let msgID { inbox.enroll(msgID: msgID, from: sender.displayTitle, to: target.displayTitle) }
+            return .success("@\(to) was asleep — woke it; the hail is typed once its claude is up"
+                + (msgID.map { " — reply requested (\($0))" } ?? ""))
+        }
         if let block = peerBlock(target) {
             return .failure("not delivered: @\(target.displayTitle) \(block.reason)")
         }
         if let inReplyTo { inbox.markAnswered(inReplyTo) }
-        let msgID = needsReply ? idGenerator() : nil
         guard let reason = deliver(body, to: target, from: sender.displayTitle, replyTo: msgID) else {
             guard let msgID else { return .success("hailed @\(to)") }
             inbox.enroll(msgID: msgID, from: sender.displayTitle, to: target.displayTitle)
@@ -301,6 +312,13 @@ public final class BridgeCore {
     public func inject(to: String, text: String) -> BridgeResult {
         guard let target = manager.session(forCallsign: to) else { return .failure("no station @\(to)") }
         if let refused = refuseIfClientToolsOutstanding(target) { return refused }
+        // A sleeping tab is woken, and the text typed once its claude is up.
+        if target.asleep {
+            guard manager.wake(target.id, toDeliver: .injected(text)) != nil else {
+                return .failure("not injected: @\(target.displayTitle) is asleep and could not be woken")
+            }
+            return .success("@\(target.displayTitle) was asleep — woke it; the text is typed once its claude is up")
+        }
         manager.inject(target.id, text: text)
         return .success("injected into @\(target.displayTitle)")
     }
@@ -340,7 +358,14 @@ public final class BridgeCore {
     public func setGoal(fromToken: String, to: String, goals: [String]) -> BridgeResult {
         guard manager.session(forToken: fromToken) != nil else { return .failure("error: unknown sender") }
         guard let target = manager.session(forCallsign: to) else { return .failure("no station @\(to)") }
-        return store(goals, on: target)
+        let result = store(goals, on: target)
+        // Goals are work to do: a sleeping tab given some is woken; the goals nudge reaches it
+        // once its claude is up.
+        guard result.ok, target.asleep else { return result }
+        guard manager.awake(target.id) != nil else {
+            return .success(result.message + " — @\(target.displayTitle) is asleep and could not be woken")
+        }
+        return .success(result.message + " — @\(target.displayTitle) was asleep; woke it")
     }
 
     /// The `AskUserQuestion` mirror: put the questions in the session's chat, where the card

@@ -485,6 +485,13 @@ struct SessionRow: View {
             if session.claudeSessionID != nil {
                 Button("Reload Tab") { model.reload(session.id) }
             }
+            // Sleep now instead of waiting out the idle hours; Awake brings the same conversation back.
+            if session.asleep {
+                Button("Awake Tab") { model.awake(session.id) }
+            } else if TabSleepPolicy.canSleep(session) {
+                Button("Sleep Tab") { model.sessions.sleep(session.id) }
+                    .accessibilityIdentifier("session-sleep-menu")
+            }
             // Watchdog opt-out is per tab; arming stays automatic (trigger phrase in a prompt).
             if let sid = session.claudeSessionID {
                 Button(model.watchdog.sessionEnabled(sid) ? "Disable Watchdog" : "Enable Watchdog") {
@@ -740,16 +747,19 @@ struct Avatar: View {
         self.init(tint: colorHex.flatMap(Color.init(hexString:)) ?? Theme.accent, symbol: symbol, size: size,
                   profile: profile)
     }
-    /// The tab asked for the user and has not been attended to: an amber "!" badge cut into
-    /// the bottom-right corner (`AttentionBadge`). Off for chat message avatars, which repeat.
-    var attention = false
+    /// What the bottom-right corner carries (`TabBadge`): the amber "!" when the tab asked for
+    /// the user, the blue "zZ" when it is asleep. Off for chat message avatars, which repeat.
+    var badge: TabBadge? = nil
 
     /// A tab's avatar. `showsAttention: false` where the avatar marks a message, not the tab.
     init(session: AgentSession, size: CGFloat = 30, showsAttention: Bool = true) {
         self.init(colorHex: session.avatarColorHex, symbol: session.avatarSymbolName, size: size,
                   profile: session.claudeProfile)
-        self.attention = showsAttention && session.needsAttention
+        self.badge = showsAttention ? TabBadge(session: session) : nil
     }
+
+    /// A sleeping tab's tile is drawn faded, so the row reads as off at a glance.
+    private var asleep: Bool { badge == .asleep }
 
     /// A faint sheen at the top-left, a touch of depth at the bottom-right, opaque at both
     /// ends. Fading to 55% opacity let the background through: orange went brown on the dark
@@ -779,8 +789,10 @@ struct Avatar: View {
                 .foregroundStyle(glyph)
         }
         .frame(width: size, height: size)
+        .saturation(asleep ? 0.25 : 1)
+        .opacity(asleep ? 0.7 : 1)
         .profileCornerMark(profile, size: size)
-        .attentionBadge(attention, size: size)
+        .tabBadge(badge, size: size)
     }
 }
 
