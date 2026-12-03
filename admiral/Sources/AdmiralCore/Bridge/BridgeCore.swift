@@ -87,8 +87,19 @@ public final class BridgeCore {
         if let suffix = titleSuffix, !suffix.isEmpty { heading = "\(name) \(suffix)" }
         else if let title, !title.isEmpty { heading = title }
         else { heading = name }
+        if NotificationKind.raisesAttention.contains(kind) { manager.raiseAttention(session.id) }
         postNotification(session.id, kind, heading, text)
         return .success("notification requested for \(name)")
+    }
+
+    /// An AskUserQuestion — the built-in (via the PreToolUse hook) or the chat mirror — goes
+    /// through the same routine as `notify`: "@CALLSIGN is asking" + the first question.
+    @discardableResult
+    func notifyAsking(token: String, questions: [AskQuestion]) -> BridgeResult {
+        let first = questions.first?.question ?? ""
+        let body = HookNotification.truncated(first)
+        return notify(token: token, kind: NotificationKind.question.rawValue, titleSuffix: "is asking",
+                      body: body.isEmpty ? "Claude has a question for you" : body)
     }
 
     public func roster(token: String) -> [RosterEntry] {
@@ -346,6 +357,7 @@ public final class BridgeCore {
         }
         ChatLedger.append(ChatEvent(ts: now(), kind: .ask, questions: questions),
                           base: supportDir, session: sid)
+        notifyAsking(token: token, questions: questions)
         return .success("Shown to the user in Admiral's chat view. Their answers will arrive as "
             + "their next message. End your turn now with one short line saying you are waiting "
             + "for their answers; do not guess them or continue the task.")

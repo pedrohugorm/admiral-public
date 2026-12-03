@@ -125,7 +125,51 @@ struct CornerRemainder: Shape {
     }
 }
 
+/// The tab needs the user: an amber "!" badge over the tile's bottom-right corner. The tile is
+/// cut away in a ring around it instead of the badge carrying a ring of the background color,
+/// so it reads on any row — selected, hovered, sidebar or sheet.
+struct AttentionBadge: ViewModifier {
+    let size: CGFloat
+    static let amber = Color(red: 1.0, green: 0.62, blue: 0.0)
+
+    func body(content: Content) -> some View {
+        let d = (size * 0.5).rounded()
+        let gap = max(1.5, size * 0.06)
+        // The badge's center, pushed past the corner so it overhangs.
+        let center = CGPoint(x: size - d / 2 + size * 0.16 - gap, y: size - d / 2 + size * 0.14 - gap)
+        content
+            .mask {
+                Rectangle()
+                    .overlay {
+                        Circle().frame(width: d + 2 * gap, height: d + 2 * gap)
+                            .position(center)
+                            .blendMode(.destinationOut)
+                    }
+                    .compositingGroup()
+            }
+            .overlay(alignment: .topLeading) {
+                ZStack {
+                    Circle().fill(Self.amber)
+                    Text("!").font(.system(size: d * 0.72, weight: .heavy))
+                        .foregroundStyle(.black.opacity(0.85))
+                }
+                .frame(width: d, height: d)
+                .position(center)
+                .help("Needs you")
+                .accessibilityElement()
+                .accessibilityLabel("Needs you")
+                .accessibilityIdentifier("session-attention-badge")
+            }
+    }
+}
+
 extension View {
+    /// Badges a tab's avatar tile of side `size` when it needs the user (nothing when false).
+    @ViewBuilder
+    func attentionBadge(_ on: Bool, size: CGFloat) -> some View {
+        if on { modifier(AttentionBadge(size: size)) } else { self }
+    }
+
     /// Cuts the profile's corner into a tab's avatar tile of side `size` (nothing for nil).
     func profileCornerMark(_ slug: String?, size: CGFloat) -> some View {
         modifier(ProfileCornerMark(slug: slug, size: size))

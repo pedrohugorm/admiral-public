@@ -124,6 +124,30 @@ extension AppModel {
                 await draw("sidebar-profile-dot-rail", sidebar(collapsed: true), NSSize(width: 56, height: 124), dark: dark)
             }
 
+            // The attention badge: a profile tab and a default tab that need the user (the
+            // default one selected), beside a profile tab that does not. Then the Dock tile.
+            var askingTeam = namedTeam; askingTeam.needsAttention = true
+            var askingDefault = namedDefault; askingDefault.needsAttention = true
+            let asking = [askingTeam, askingDefault, namedPersonal]
+            func attentionSidebar(collapsed: Bool) -> some View {
+                VStack(spacing: 0) {
+                    ForEach(Array(asking.enumerated()), id: \.offset) { i, s in
+                        SessionRow(session: s, collapsed: collapsed, selected: i == 1)
+                    }
+                }
+                .padding(.vertical, 8)
+                .frame(width: collapsed ? 56 : 240)
+                .background(Theme.sidebarBackground)
+            }
+            for dark in [true, false] {
+                await draw("sidebar-attention", attentionSidebar(collapsed: false), NSSize(width: 240, height: 124), dark: dark)
+                await draw("sidebar-attention-rail", attentionSidebar(collapsed: true), NSSize(width: 56, height: 124), dark: dark)
+            }
+            await draw("dock-attention", DockAttentionTile(icon: NSApp.applicationIconImage).frame(width: 256, height: 256),
+                       NSSize(width: 256, height: 256), dark: true)
+            await draw("dock-plain", Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 256, height: 256),
+                       NSSize(width: 256, height: 256), dark: true)
+
             // team marked as used when none is chosen: Settings says so, and the New form opened
             // on one of its folders preselects it with no pick.
             store.setFallback("team")
@@ -145,6 +169,20 @@ extension AppModel {
                   "claudeProfile=\(made?.claudeProfile ?? "nil")")
             check("its config dir is the profile's", made.map { self.sessions.claudeHome(for: $0).lastPathComponent }
                   == ".claude-team", made.map { self.sessions.claudeHome(for: $0).path } ?? "no tab")
+
+            // The live Dock tile follows the tabs: one flagged → the badge view, none → the plain icon.
+            func tile() -> String { String(describing: NSApp.dockTile.contentView.map { type(of: $0) }) }
+            if let id = made?.id {
+                self.sessions.raiseAttention(id)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                check("Dock tile badged while a tab needs you",
+                      NSApp.dockTile.contentView is NSHostingView<DockAttentionTile>, tile())
+                self.sessions.selectedID = id
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                check("Dock tile plain once attended", NSApp.dockTile.contentView == nil, tile())
+            } else {
+                check("Dock tile follows the tabs", false, "no tab to flag")
+            }
             let refusedBefore = self.sessions.sessions.count
             self.newSession(name: "probe-refused", cwd: "/tmp", claudeProfile: "team")
             check("a folder outside the profile's list opens no tab", self.sessions.sessions.count == refusedBefore,

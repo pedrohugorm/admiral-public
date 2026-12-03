@@ -12,8 +12,17 @@ public final class SessionManager: ObservableObject {
     @Published public var selectedID: UUID? {
         didSet {
             guard let id = selectedID else { return }
-            update(id) { if $0.hasUnseenWork { $0.hasUnseenWork = false } }
+            update(id) {
+                if $0.hasUnseenWork { $0.hasUnseenWork = false }
+                if $0.needsAttention { $0.needsAttention = false }
+            }
         }
+    }
+
+    /// The tab asked for the user (`notify`, an AskUserQuestion): flag it until the user
+    /// selects it or answers it.
+    public func raiseAttention(_ id: UUID) {
+        update(id) { if !$0.needsAttention { $0.needsAttention = true } }
     }
     @Published public private(set) var conversations: [UUID: Conversation] = [:]
     /// Each session's chat (its ledger, folded) — what the Chat view draws.
@@ -1030,7 +1039,7 @@ public final class SessionManager: ObservableObject {
     @discardableResult
     public func sendTyped(_ id: UUID, text: String) -> Bool {
         guard let driver = drivers[id] else { return false }
-        update(id) { $0.lastActivityAt = Date() }
+        update(id) { $0.lastActivityAt = Date(); $0.needsAttention = false }
         return driver.submitTyped(Self.typedText(text))
     }
 
@@ -1039,7 +1048,7 @@ public final class SessionManager: ObservableObject {
     @discardableResult
     public func answerAsk(_ id: UUID, questions: [AskQuestion], answers: [String]) -> Bool {
         guard let driver = drivers[id] else { return false }
-        update(id) { $0.lastActivityAt = Date() }
+        update(id) { $0.lastActivityAt = Date(); $0.needsAttention = false }
         return driver.answer(questions: questions, answers: answers)
     }
 

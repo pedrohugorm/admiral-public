@@ -938,6 +938,12 @@ final class AppModel: ObservableObject {
         manager.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &bag)
+        // The Dock icon carries the amber "!" while any tab needs the user.
+        manager.$sessions
+            .map { $0.contains(where: \.needsAttention) }
+            .removeDuplicates()
+            .sink { DockAttention.show($0) }
+            .store(in: &bag)
         // Same for goals, which the panel draws from their file: without this a goal changed
         // from the panel's menu, or over the bridge, shows only once something else redraws.
         goals.objectWillChange

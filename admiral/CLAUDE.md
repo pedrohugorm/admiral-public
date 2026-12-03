@@ -259,7 +259,12 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   selected) suppresses `terminal`/`needsInput` only. Only "done" notifies (watchdog `.notifyDone`,
   goals `.notifyAllDone`); the nag/probe nudges are typed into the tab and post nothing — `.nudge`
   (default off) is reserved so any future nudge notification is opt-in. Existing tabs keep old hook files
-  until restarted.
+  until restarted. **Asking for the user is one routine**: `notify` (the standing instructions,
+  `AttentionInstructions`, tell every session to call it whenever it needs the user's input),
+  the built-in AskUserQuestion (via the hook's `notify`), the chat mirror (`notifyAsking`) and an
+  ACP question all raise `AgentSession.needsAttention` (`NotificationKind.raisesAttention`), whatever
+  the toggles say. It draws the amber "!" badge on the tab's avatar and on the Dock icon
+  (`DockAttention`), and clears when the tab is selected or the user types or answers in it.
 - **Goal guidance is data, not a literal** — `GoalGuidance` reads
   `<supportDir>/goal-guidance.txt` (plain prose; absent or blank = the built-in), and
   `tools/list` splices it into both `set_goal` descriptions *as it answers*, so an edit lands

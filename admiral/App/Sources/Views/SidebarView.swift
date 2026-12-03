@@ -740,9 +740,15 @@ struct Avatar: View {
         self.init(tint: colorHex.flatMap(Color.init(hexString:)) ?? Theme.accent, symbol: symbol, size: size,
                   profile: profile)
     }
-    init(session: AgentSession, size: CGFloat = 30) {
+    /// The tab asked for the user and has not been attended to: an amber "!" badge cut into
+    /// the bottom-right corner (`AttentionBadge`). Off for chat message avatars, which repeat.
+    var attention = false
+
+    /// A tab's avatar. `showsAttention: false` where the avatar marks a message, not the tab.
+    init(session: AgentSession, size: CGFloat = 30, showsAttention: Bool = true) {
         self.init(colorHex: session.avatarColorHex, symbol: session.avatarSymbolName, size: size,
                   profile: session.claudeProfile)
+        self.attention = showsAttention && session.needsAttention
     }
 
     /// A faint sheen at the top-left, a touch of depth at the bottom-right, opaque at both
@@ -774,6 +780,7 @@ struct Avatar: View {
         }
         .frame(width: size, height: size)
         .profileCornerMark(profile, size: size)
+        .attentionBadge(attention, size: size)
     }
 }
 

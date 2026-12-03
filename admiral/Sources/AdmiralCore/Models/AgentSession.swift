@@ -85,6 +85,10 @@ public struct AgentSession: Identifiable, Sendable, Hashable {
     /// haven't visited it since. Drives the sidebar's "unseen completed work" dot. Ephemeral
     /// (in-memory; reset on relaunch); set in `refreshStatuses`, cleared on selection.
     public var hasUnseenWork: Bool = false
+    /// The session asked for the user — `notify`, or an AskUserQuestion — and the user has
+    /// not attended to it since. Drives the avatar's attention badge. Ephemeral; raised by
+    /// `SessionManager.raiseAttention`, cleared on selection and on the user's input.
+    public var needsAttention: Bool = false
     /// Scratch tab (API-created, or asked for on MCP `commission` / the New form): rendered
     /// mini at the bottom of the sidebar, skipped by keyboard navigation and reorder, never
     /// persisted for restore, and reaped once idle with no open goals.

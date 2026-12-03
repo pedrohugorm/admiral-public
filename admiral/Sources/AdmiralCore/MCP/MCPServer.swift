@@ -256,11 +256,13 @@ public struct MCPServer {
              + "session token is unknown (Admiral not wired).",
              [:]),
         tool("notify",
-             "Show a native macOS notification for YOUR tab: use it when you need the user's "
-             + "attention (a decision, a finished long task, a blocker) and they may be in "
-             + "another app or tab. Clicking it brings Admiral forward and selects your tab. "
-             + "`body` is the message; `title` defaults to your callsign. Respects Settings → "
-             + "Notifications (a disabled toggle drops it silently). Keep it short and rare.",
+             "Tell the user that YOUR tab needs them: call it whenever you need their input — "
+             + "a question only they can answer, a decision, an approval, a blocker only they "
+             + "can clear — then end the turn. It shows a macOS notification (clicking it "
+             + "selects your tab) and flags your tab in the sidebar until they look at it. "
+             + "Once per thing you need; not for progress, results or FYIs. `body` says what "
+             + "you need in one line; `title` defaults to your callsign. AskUserQuestion "
+             + "does this by itself.",
              ["body": "string", "title": "string?"]),
         tool("roster",
              "List OTHER stations currently online in this Admiral instance — callsign, agent "

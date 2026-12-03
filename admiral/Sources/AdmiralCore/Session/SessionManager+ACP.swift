@@ -234,6 +234,7 @@ extension SessionManager {
         }
         ChatLedger.append(event, base: supportDir, session: sid)
         refreshChat(id)
+        if NotificationKind.raisesAttention.contains(note.kind) { raiseAttention(id) }
         postNotification(
             id, note.kind, "@\(session.displayTitle) \(note.suffix)", HookNotification.truncated(note.body))
     }
