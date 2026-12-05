@@ -172,6 +172,29 @@ extension AppModel {
                            NSSize(width: 600, height: 560), dark: dark)
             }
 
+            // Never sleeps: a coffee cup where zZ goes, unfaded; the "!" still wins over it.
+            var coffee = namedPersonal; coffee.neverSleeps = true
+            var coffeeAsking = askingTeam; coffeeAsking.neverSleeps = true
+            check("a never-sleeps tab wears the coffee cup", TabBadge(session: coffee) == .neverSleeps,
+                  "\(String(describing: TabBadge(session: coffee)))")
+            check("the ! outranks the coffee cup", TabBadge(session: coffeeAsking) == .attention,
+                  "\(String(describing: TabBadge(session: coffeeAsking)))")
+            let coffeeRows = [sleeping, coffee, coffeeAsking]
+            func coffeeSidebar(collapsed: Bool) -> some View {
+                VStack(spacing: 0) {
+                    ForEach(Array(coffeeRows.enumerated()), id: \.offset) { i, s in
+                        SessionRow(session: s, collapsed: collapsed, selected: i == 1)
+                    }
+                }
+                .padding(.vertical, 8)
+                .frame(width: collapsed ? 56 : 240)
+                .background(Theme.sidebarBackground)
+            }
+            for dark in [true, false] {
+                await draw("sidebar-never-sleeps", coffeeSidebar(collapsed: false), NSSize(width: 240, height: 124), dark: dark)
+                await draw("sidebar-never-sleeps-rail", coffeeSidebar(collapsed: true), NSSize(width: 56, height: 124), dark: dark)
+            }
+
             // team marked as used when none is chosen: Settings says so, and the New form opened
             // on one of its folders preselects it with no pick.
             store.setFallback("team")

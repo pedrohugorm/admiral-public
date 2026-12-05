@@ -13,7 +13,8 @@ final class TabSleepTests: XCTestCase {
     }
 
     private func manager(host: FakeTerminalHost, claudeHome: URL? = nil, support: URL? = nil,
-                         store: OpenSessionsStore? = nil) -> SessionManager {
+                         store: OpenSessionsStore? = nil,
+                         appearance: SessionAppearanceStore? = nil) -> SessionManager {
         let defaults = { UserDefaults(suiteName: "admiral-test-\(UUID().uuidString)")! }
         // The app's recipe: one `zsh -ilc` command line, where `--session-id` becomes `--resume`.
         let recipe = AgentType(
@@ -23,7 +24,7 @@ final class TabSleepTests: XCTestCase {
         return SessionManager(
             host: host, claudeHome: claudeHome ?? temp(), executablePath: "/bin/zsh",
             defaultAgentType: recipe,
-            appearanceStore: SessionAppearanceStore(defaults: defaults()),
+            appearanceStore: appearance ?? SessionAppearanceStore(defaults: defaults()),
             openSessionsStore: store ?? OpenSessionsStore(defaults: defaults()),
             supportDir: support ?? temp())
     }
@@ -226,6 +227,64 @@ final class TabSleepTests: XCTestCase {
         XCTAssertEqual(m.selectedID, tab.id)
         m.sleep(tab.id)
         XCTAssertEqual(m.sessions.first?.asleep, true)
+    }
+
+    // MARK: - Never sleeps
+
+    func testANeverSleepsTabIsNeverPicked() {
+        let now = Date()
+        var forever = tab(now, ago: 30 * day); forever.neverSleeps = true
+        let stale = tab(now, ago: 30 * day)
+        XCTAssertEqual(sleepable([forever, stale], now: now), [stale.id])
+    }
+
+    func testNeverSleepsSurvivesTheSweepAndSleepByHand() {
+        let m = manager(host: FakeTerminalHost())
+        let keeper = m.commission(callsign: "keeper", cwd: "/a")
+        let tab = m.commission(callsign: "t", cwd: "/b")
+        m.selectedID = keeper.id
+        m.setNeverSleeps(tab.id, true)
+        m.sleepIdleTabs(now: Date().addingTimeInterval(30 * day))
+        XCTAssertEqual(m.sessions.first { $0.id == tab.id }?.asleep, false, "the sweep skips it")
+        m.sleep(tab.id)
+        XCTAssertEqual(m.sessions.first { $0.id == tab.id }?.asleep, false, "Sleep Tab is refused")
+        m.setNeverSleeps(tab.id, false)
+        m.sleepIdleTabs(now: Date().addingTimeInterval(30 * day))
+        XCTAssertEqual(m.sessions.first { $0.id == tab.id }?.asleep, true, "Allow Sleep restores the sweep")
+    }
+
+    func testNeverSleepsOnASleepingTabWakesIt() throws {
+        let host = FakeTerminalHost()
+        let m = manager(host: host)
+        let keeper = m.commission(callsign: "keeper", cwd: "/a")
+        let tab = m.commission(callsign: "t", cwd: "/b")
+        m.selectedID = keeper.id
+        m.sleep(tab.id)
+        m.setNeverSleeps(tab.id, true)
+        let woke = try XCTUnwrap(m.sessions.first { $0.claudeSessionID == tab.claudeSessionID })
+        XCTAssertFalse(woke.asleep)
+        XCTAssertTrue(woke.neverSleeps)
+        XCTAssertNotNil(m.handle(for: woke.id), "its claude runs again")
+    }
+
+    /// The flag rides the tab's saved look: a restart brings it back on, and a tab overdue at
+    /// launch or saved asleep still comes back awake.
+    func testNeverSleepsSurvivesARestart() throws {
+        let home = temp(), now = Date()
+        let looks = SessionAppearanceStore(defaults: UserDefaults(suiteName: "admiral-test-\(UUID().uuidString)")!)
+        let first = manager(host: FakeTerminalHost(), claudeHome: home, appearance: looks)
+        let tab = first.commission(callsign: "t", cwd: "/b")
+        let sid = try XCTUnwrap(tab.claudeSessionID)
+        first.setNeverSleeps(tab.id, true)
+
+        let second = manager(host: FakeTerminalHost(), claudeHome: home, appearance: looks)
+        try transcript(home: home, sid: sid, cwd: "/b", ago: 30 * day, now: now)
+        var record = OpenSessionRecord(cwd: "/b", sessionID: sid, callsign: "t")
+        XCTAssertFalse(second.restoreSleepPlan(for: record, now: now).asleep, "overdue, but never sleeps")
+        record.asleep = true
+        XCTAssertFalse(second.restoreSleepPlan(for: record, now: now).asleep, "saved asleep, but never sleeps")
+        let restored = second.commission(callsign: "t", cwd: "/b", sessionID: sid, resume: true)
+        XCTAssertTrue(restored.neverSleeps)
     }
 
     // MARK: - Messages wake a sleeping tab

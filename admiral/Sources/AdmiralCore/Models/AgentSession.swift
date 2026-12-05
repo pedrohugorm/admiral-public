@@ -93,6 +93,10 @@ public struct AgentSession: Identifiable, Sendable, Hashable {
     /// free memory and nothing runs until `SessionManager.awake` resumes the conversation.
     /// Persisted in the restore record, so a relaunch keeps it asleep instead of spawning it.
     public var asleep: Bool = false
+    /// The user set this tab to never sleep (right-click → Never Sleep): `TabSleepPolicy`
+    /// skips it, and the avatar wears a coffee cup. Persisted with the tab's look
+    /// (`SessionAppearance.neverSleeps`).
+    public var neverSleeps: Bool = false
     /// Scratch tab (API-created, or asked for on MCP `commission` / the New form): rendered
     /// mini at the bottom of the sidebar, skipped by keyboard navigation and reorder, never
     /// persisted for restore, and reaped once idle with no open goals.

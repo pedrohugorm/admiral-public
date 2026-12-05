@@ -403,6 +403,7 @@ public final class SessionManager: ObservableObject {
             scratch: scratch
         )
         session.claudeProfile = claudeProfile
+        session.neverSleeps = appearance.neverSleeps == true
         // Restore this session's touched-repo footprint (managed sessions only) so a resumed
         // session shows the repos it had written to, not an empty panel.
         if managesSessionID {
@@ -880,7 +881,8 @@ public final class SessionManager: ObservableObject {
     /// name, look, chat and every persisted store; the restore record says asleep, so a
     /// relaunch brings it back asleep instead of spawning it.
     public func sleep(_ id: UUID) {
-        guard let s = sessions.first(where: { $0.id == id }), TabSleepPolicy.canSleep(s), !s.asleep else { return }
+        guard let s = sessions.first(where: { $0.id == id }), TabSleepPolicy.canSleep(s), !s.asleep,
+              !s.neverSleeps else { return }
         drivers[id]?.terminate()
         drivers[id] = nil
         claudePIDResolved.remove(id)
@@ -903,6 +905,21 @@ public final class SessionManager: ObservableObject {
         return fresh
     }
 
+    /// Right-click → Never Sleep / Allow Sleep. On: the sleep sweep and the restart overdue
+    /// check skip the tab, and one that is asleep wakes now. Saved with the tab's look, so a
+    /// restart, reload or wake keeps it. Only for a tab that can sleep at all.
+    public func setNeverSleeps(_ id: UUID, _ on: Bool) {
+        guard let s = sessions.first(where: { $0.id == id }), TabSleepPolicy.canSleep(s),
+              s.neverSleeps != on else { return }
+        var target = id
+        if on, s.asleep {
+            guard let woke = awake(id) else { return }
+            target = woke.id
+        }
+        update(target) { $0.neverSleeps = on }
+        persistAppearance(target)
+    }
+
     /// Bring back a tab that was asleep at quit, still asleep: no process, its saved look, and
     /// the same restore record. `agentType` is the recipe `awake` will relaunch it with.
     @discardableResult
@@ -916,6 +933,7 @@ public final class SessionManager: ObservableObject {
             customName: appearance.name, avatarColorHex: appearance.colorHex,
             avatarSymbol: appearance.symbol, providerID: record.providerID)
         session.claudeProfile = record.claudeProfile
+        session.neverSleeps = appearance.neverSleeps == true
         session.asleep = true
         session.touchedRepos = touchedReposStore.repos(forSession: record.sessionID)
         install(session, driver: nil)
@@ -1035,7 +1053,8 @@ public final class SessionManager: ObservableObject {
         // register()-ed test sessions that never got a persistent id.
         guard let s = sessions.first(where: { $0.id == id }), let sid = s.claudeSessionID else { return }
         appearanceStore.setAppearance(
-            SessionAppearance(name: s.customName, colorHex: s.avatarColorHex, symbol: s.avatarSymbol),
+            SessionAppearance(name: s.customName, colorHex: s.avatarColorHex, symbol: s.avatarSymbol,
+                              neverSleeps: s.neverSleeps),
             forSession: sid
         )
     }
@@ -1435,6 +1454,8 @@ public final class SessionManager: ObservableObject {
     public func restoreSleepPlan(for record: OpenSessionRecord, now: Date = Date()) -> (lastActivity: Date?, asleep: Bool) {
         guard !record.isBash, record.acpAgentName == nil else { return (nil, false) }
         let last = transcriptModified(sessionID: record.sessionID, cwd: record.cwd, profile: record.claudeProfile)
+        // A never-sleeps tab comes back awake however long it sat, even from a record saved asleep.
+        if appearanceStore.appearance(forSession: record.sessionID).neverSleeps == true { return (last, false) }
         let overdue = last.map { now.timeIntervalSince($0) >= sleepThresholdProvider() } ?? false
         return (last, record.asleep == true || overdue)
     }

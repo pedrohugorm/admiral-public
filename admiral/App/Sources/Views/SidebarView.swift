@@ -488,9 +488,16 @@ struct SessionRow: View {
             // Sleep now instead of waiting out the idle hours; Awake brings the same conversation back.
             if session.asleep {
                 Button("Awake Tab") { model.awake(session.id) }
-            } else if TabSleepPolicy.canSleep(session) {
+            } else if TabSleepPolicy.canSleep(session), !session.neverSleeps {
                 Button("Sleep Tab") { model.sessions.sleep(session.id) }
                     .accessibilityIdentifier("session-sleep-menu")
+            }
+            // Never Sleep exempts the tab from idle sleep (and wakes it if asleep); a coffee cup marks it.
+            if TabSleepPolicy.canSleep(session) {
+                Button(session.neverSleeps ? "Allow Sleep" : "Never Sleep") {
+                    model.sessions.setNeverSleeps(session.id, !session.neverSleeps)
+                }
+                .accessibilityIdentifier("session-never-sleeps-menu")
             }
             // Watchdog opt-out is per tab; arming stays automatic (trigger phrase in a prompt).
             if let sid = session.claudeSessionID {

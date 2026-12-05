@@ -26,7 +26,7 @@ public enum TabSleepPolicy {
         threshold: TimeInterval
     ) -> [UUID] {
         sessions.filter { s in
-            guard canSleep(s), !s.asleep, s.id != selectedID, s.status != .busy,
+            guard canSleep(s), !s.asleep, !s.neverSleeps, s.id != selectedID, s.status != .busy,
                   !s.needsAttention, !withOpenGoals.contains(s.id) else { return false }
             guard let last = s.lastActivityAt ?? s.spawnedAt else { return false }
             return now.timeIntervalSince(last) >= threshold

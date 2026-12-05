@@ -131,9 +131,30 @@ enum TabBadge {
     case attention
     /// The tab went to sleep after inactivity: a blue "zZ".
     case asleep
+    /// The user set the tab to never sleep: a coffee cup. The "!" outranks it.
+    case neverSleeps
 
     init?(session: AgentSession) {
-        if session.asleep { self = .asleep } else if session.needsAttention { self = .attention } else { return nil }
+        if session.asleep { self = .asleep }
+        else if session.needsAttention { self = .attention }
+        else if session.neverSleeps { self = .neverSleeps }
+        else { return nil }
+    }
+
+    var label: String {
+        switch self {
+        case .attention: "Needs you"
+        case .asleep: "Asleep"
+        case .neverSleeps: "Never sleeps"
+        }
+    }
+
+    var accessibilityID: String {
+        switch self {
+        case .attention: "session-attention-badge"
+        case .asleep: "session-asleep-badge"
+        case .neverSleeps: "session-never-sleeps-badge"
+        }
     }
 }
 
@@ -145,6 +166,7 @@ struct AttentionBadge: ViewModifier {
     var kind: TabBadge = .attention
     static let amber = Color(red: 1.0, green: 0.62, blue: 0.0)
     static let sleepBlue = Color(red: 0.45, green: 0.55, blue: 0.95)
+    static let coffeeBrown = Color(red: 0.55, green: 0.36, blue: 0.22)
 
     @ViewBuilder
     private func face(_ d: CGFloat) -> some View {
@@ -164,10 +186,16 @@ struct AttentionBadge: ViewModifier {
                 }
                 .foregroundStyle(.white)
             }
+        case .neverSleeps:
+            ZStack {
+                Circle().fill(Self.coffeeBrown)
+                Image(systemName: "cup.and.saucer.fill").font(.system(size: d * 0.5, weight: .bold))
+                    .foregroundStyle(.white)
+            }
         }
     }
 
-    private var label: String { kind == .asleep ? "Asleep" : "Needs you" }
+    private var label: String { kind.label }
 
     func body(content: Content) -> some View {
         let d = (size * 0.5).rounded()
@@ -191,7 +219,7 @@ struct AttentionBadge: ViewModifier {
                 .help(label)
                 .accessibilityElement()
                 .accessibilityLabel(label)
-                .accessibilityIdentifier(kind == .asleep ? "session-asleep-badge" : "session-attention-badge")
+                .accessibilityIdentifier(kind.accessibilityID)
             }
     }
 }
