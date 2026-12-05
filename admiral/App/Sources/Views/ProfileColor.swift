@@ -131,7 +131,7 @@ enum TabBadge {
     case attention
     /// The tab went to sleep after inactivity: a blue "zZ".
     case asleep
-    /// The user set the tab to never sleep: a coffee cup. The "!" outranks it.
+    /// The user set the tab to never sleep: a coffee bean. The "!" outranks it.
     case neverSleeps
 
     init?(session: AgentSession) {
@@ -155,6 +155,18 @@ enum TabBadge {
         case .asleep: "session-asleep-badge"
         case .neverSleeps: "session-never-sleeps-badge"
         }
+    }
+}
+
+/// The S-shaped seam down a coffee bean's long axis, drawn in the bean's own frame.
+struct CoffeeBeanCrease: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: r.midX, y: r.minY + r.height * 0.1))
+        p.addCurve(to: CGPoint(x: r.midX, y: r.maxY - r.height * 0.1),
+                   control1: CGPoint(x: r.minX + r.width * 0.15, y: r.minY + r.height * 0.4),
+                   control2: CGPoint(x: r.maxX - r.width * 0.15, y: r.minY + r.height * 0.6))
+        return p
     }
 }
 
@@ -189,8 +201,14 @@ struct AttentionBadge: ViewModifier {
         case .neverSleeps:
             ZStack {
                 Circle().fill(Self.coffeeBrown)
-                Image(systemName: "cup.and.saucer.fill").font(.system(size: d * 0.5, weight: .bold))
-                    .foregroundStyle(.white)
+                // SF Symbols has no bean, and the cup's handle and saucer blur at badge size.
+                ZStack {
+                    Ellipse().fill(.white)
+                    CoffeeBeanCrease().stroke(Self.coffeeBrown,
+                                              style: StrokeStyle(lineWidth: max(1, d * 0.09), lineCap: .round))
+                }
+                .frame(width: d * 0.52, height: d * 0.74)
+                .rotationEffect(.degrees(35))
             }
         }
     }

@@ -431,6 +431,14 @@ buttons is not done.
   `commission`, restore, reload and fork.
 - **Look before you say done:** render every new or changed surface with a probe, in dark and
   light, and open the PNGs. Fix spacing, alignment and truncation before you report.
+- **Always run `build-review-fix`:** every change to the App's UI goes through the
+  `.claude/workflows/build-review-fix.js` workflow before it is called done or released. Asking
+  for a UI change is the opt-in to run it. It builds the change, renders every affected area
+  with the isolated probes, and loops a UX reviewer, a flow reviewer and an engineering reviewer
+  with a fixer until all three approve. Run it in a worktree and push only after it approves:
+  `Workflow({name: "build-review-fix", args: {worktree: "<abs path>", task: "<the change>",
+  areas: [<the areas it touches>]}})`. Omit `task` to audit the whole app. A run that ends
+  unapproved is not done: report what is still open.
 
 ## Code design review (practice)
 

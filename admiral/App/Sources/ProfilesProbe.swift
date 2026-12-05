@@ -172,12 +172,12 @@ extension AppModel {
                            NSSize(width: 600, height: 560), dark: dark)
             }
 
-            // Never sleeps: a coffee cup where zZ goes, unfaded; the "!" still wins over it.
+            // Never sleeps: a coffee bean where zZ goes, unfaded; the "!" still wins over it.
             var coffee = namedPersonal; coffee.neverSleeps = true
             var coffeeAsking = askingTeam; coffeeAsking.neverSleeps = true
-            check("a never-sleeps tab wears the coffee cup", TabBadge(session: coffee) == .neverSleeps,
+            check("a never-sleeps tab wears the coffee bean", TabBadge(session: coffee) == .neverSleeps,
                   "\(String(describing: TabBadge(session: coffee)))")
-            check("the ! outranks the coffee cup", TabBadge(session: coffeeAsking) == .attention,
+            check("the ! outranks the coffee bean", TabBadge(session: coffeeAsking) == .attention,
                   "\(String(describing: TabBadge(session: coffeeAsking)))")
             let coffeeRows = [sleeping, coffee, coffeeAsking]
             func coffeeSidebar(collapsed: Bool) -> some View {
