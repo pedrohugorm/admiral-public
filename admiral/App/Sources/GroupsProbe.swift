@@ -131,11 +131,14 @@ extension AppModel {
             // Flag off, even with a group id left behind, the panel is the tab's, pixel for pixel.
             self.sessions.selectedID = fixture.footprintTab
             self.selectedGroupID = checkout.id
-            await draw("footprint-flag-off", TouchedReposPanel(), footprintSize, dark: true)
-            check("flag off: footprint is the tab's",
-                  FileManager.default.contents(atPath: dir + "/footprint-flag-off.png")
-                      == FileManager.default.contents(atPath: dir + "/footprint-tab.png"),
-                  "footprint-flag-off.png == footprint-tab.png")
+            for dark in [true, false] {
+                let suffix = dark ? "" : "-light"
+                await draw("footprint-flag-off", TouchedReposPanel(), footprintSize, dark: dark)
+                check("flag off: footprint is the tab's\(dark ? "" : " (light)")",
+                      FileManager.default.contents(atPath: dir + "/footprint-flag-off\(suffix).png")
+                          == FileManager.default.contents(atPath: dir + "/footprint-tab\(suffix).png"),
+                      "footprint-flag-off\(suffix).png == footprint-tab\(suffix).png")
+            }
             finish()
         }
     }

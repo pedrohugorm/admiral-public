@@ -213,6 +213,14 @@ public final class SessionManager: ObservableObject {
 
     public func claudeHome(for session: AgentSession) -> URL { claudeHome(profile: session.claudeProfile) }
 
+    /// The `CLAUDE_CONFIG_DIR` a tab on `profile` is launched with: nil for the default profile
+    /// (claude reads `~/.claude`), else the profile's dir. The one place that string is made —
+    /// claude names the profile's Keychain login after it (`ClaudeCredential.keychainService`),
+    /// so the launch and the usage read must agree byte for byte.
+    nonisolated public func claudeConfigDir(profile: String?) -> String? {
+        profile.map { ClaudeProfiles.configDir(slug: $0, defaultHome: claudeHome).path }
+    }
+
     /// Every config dir an open tab's claude writes its session file into — the default one
     /// always, plus each profile in use.
     var sessionFileHomes: [URL] {
@@ -446,7 +454,7 @@ public final class SessionManager: ObservableObject {
         for (key, value) in environmentOverrides { env[key] = value }
         // A Claude account profile is its config dir: claude reads its login, sessions/ and
         // .claude.json from there. The default profile sets nothing, exactly as before.
-        if claudeProfile != nil { env["CLAUDE_CONFIG_DIR"] = home.path }
+        if let configDir = claudeConfigDir(profile: claudeProfile) { env["CLAUDE_CONFIG_DIR"] = configDir }
         // Color killers often ride in from whatever launched the GUI app (Cursor, a shell
         // with NO_COLOR=1, CI wrappers). chalk / Claude Code treat NO_COLOR or FORCE_COLOR=0
         // as "emit no SGR" — near black-and-white TUI — even when COLORTERM=truecolor is set.

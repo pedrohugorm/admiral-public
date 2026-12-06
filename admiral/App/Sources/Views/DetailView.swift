@@ -30,7 +30,8 @@ struct DetailView: View {
                     teammates: teammates(for: session),
                     prStatus: model.prStatus,
                     onMerge: { model.mergeSelectedPR() },
-                    confirmingMerge: $model.confirmingMerge
+                    confirmingMerge: $model.confirmingMerge,
+                    usage: model.usage.reading(for: session)
                 )
             }
             .paneBackground(Theme.contentBackground)

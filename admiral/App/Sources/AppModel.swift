@@ -24,6 +24,9 @@ final class AppModel: ObservableObject {
     let bridge: BridgeCore
     /// Prompts sent to new tabs on a cron; the `schedule_*` tools drive it too.
     let scheduler: SchedulerService
+    /// The weekly usage of each Claude profile with an open tab (the status bar's pace and
+    /// percent pills, on Max 20x only).
+    let usage: UsageService
     /// Held while this instance runs the support folder's schedules (`SchedulerLock`): a dev
     /// build beside the installed app must not open every run a second time.
     private var schedulerLock: SchedulerLock?
@@ -955,6 +958,18 @@ final class AppModel: ObservableObject {
         scheduler.profiles = { [weak manager] in manager?.claudeProfileStore?.all() ?? [] }
         self.scheduler = scheduler
         bridge.scheduler = scheduler
+        // The real Keychain and endpoint only for the real app: a test or probe launch (a test
+        // executable, -uiTestClaudeHome, or an isolated ADMIRAL_SUPPORT_DIR, as every UI test and
+        // probe is) reads nothing, so it never touches the user's logins or the network. Probes
+        // hand their own service a fixture poller. ADMIRAL_USAGE_LIVE=1 opts an isolated dev
+        // build back in, to see the live pills.
+        let claudeHome = manager.claudeHome
+        let liveLogins = UsagePoller.readsRealLogins(realClaude: realRecipe, testClaudeHome: testHome != nil,
+                                                     environment: ProcessInfo.processInfo.environment)
+        self.usage = UsageService(
+            poller: liveLogins ? .live : .none,
+            configDir: { manager.claudeConfigDir(profile: $0) },
+            account: { ClaudeProfiles.account(slug: $0, defaultHome: claudeHome)?.email })
 
         // SwiftUI does NOT propagate a nested ObservableObject's changes to observers of
         // the parent, so forward the SessionManager's change notifications. Without this,
@@ -971,6 +986,10 @@ final class AppModel: ObservableObject {
         // Same for goals, which the panel draws from their file: without this a goal changed
         // from the panel's menu, or over the bridge, shows only once something else redraws.
         goals.objectWillChange
+            .sink { [weak self] in self?.objectWillChange.send() }
+            .store(in: &bag)
+        // A new usage reading redraws the status bar's pills.
+        usage.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &bag)
         bridge.isWatchdogWatching = { [weak self] sid in self?.isWatchdogWatching(sid) ?? false }
@@ -1122,6 +1141,10 @@ final class AppModel: ObservableObject {
             _ = self?.notifications.post(kind: kind, title: title, body: body, sessionID: id)
         }
         notifications.start()
+        // Weekly usage: one poll per profile with an open Claude tab, at launch, when a tab on a
+        // new profile opens, and every 5 minutes. Before any probe branches off, so the profiles
+        // probe sees this timer poll its fixture logins (a test launch's poller reads nothing).
+        usage.start { [weak self] in self?.sessions.sessions ?? [] }
         host.onNotification = { [weak self] view, text in
             self?.handleTerminalNotification(view: view, text: text)
         }

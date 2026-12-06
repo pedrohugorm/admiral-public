@@ -127,6 +127,10 @@ open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/bu
 open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
   --args -probeProfilesUI <dir>   # Settings → Profiles (folder restriction on/off/empty) + the profile pill; fixtures to PNGs, no claude, no ~/.claude-*
                                   # also the "!" and zZ badges, the asleep panel, Settings → Sessions' sleep hours, and a live sleep → Awake
+                                  # and the status bar's weekly-usage pills: 5 levels, unknown, expired sign-in, stale, off Max 20x, tooltips,
+                                  # widths down to 426 pt with a PR + checklist (one line, no overflow), a PR chip click, the folded
+                                  # chip's merge confirm (open + Esc), and the app's own UsageService timer polling 3 profiles
+                                  # (fixture logins), drawn through DetailView
 ```
 
 `-probeTitlebar` guards a **silent** regression: the header looks right, its buttons work, and
@@ -283,6 +287,29 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   delivered later instead of lost, and what stops a relaunch or a `--resume` from announcing
   everything again. It is delivered **at once, busy or idle** (claude takes a mid-turn
   message); only an open dialog (claude's `"waiting"`) or a claude that is not running holds it.
+- **Weekly usage pills** — on a Max 20x login only, the status bar's right end shows the weekly
+  pace (five chevrons, `UsagePace`) and the percent used, for the **tab's own Claude profile**.
+  `UsageService` (App, its own 1 s timer, started by `AppModel.start()` before any probe branches
+  off) polls once per distinct profile with an open Claude tab (launch, a new profile, every
+  5 min). Until a profile's first poll lands (1–2 s) its pills are hidden, not unknown, on
+  purpose: the plan is not known yet, so drawing "Usage unavailable" would flash on every Pro or
+  Max 5x login at launch. It reads that profile's Keychain login with `/usr/bin/security` (service
+  `ClaudeCredential.keychainService` — Claude Code's sha256 of the `CLAUDE_CONFIG_DIR` that
+  `SessionManager.claudeConfigDir(profile:)` makes, so launch and read never diverge), gates on
+  `rateLimitTier` (`max_20x`; anything else hides both pills and asks nothing), then
+  `GET /api/oauth/usage`. A failed read shows unknown (a 401/403 tooltip says the sign-in expired:
+  claude renews the token only while it runs), and a reading over 30 min old is unknown, never an
+  old level. Shells, ACP and custom-model tabs bill no plan (`billsClaudePlan`). Test and probe
+  launches (`-uiTestClaudeHome`, a test executable, an isolated `ADMIRAL_SUPPORT_DIR`) read no real
+  login (`UsagePoller.readsRealLogins`); `ADMIRAL_USAGE_LIVE=1` opts an isolated dev build back in.
+- **Status bar stays one line** — `StatusBarRow` (a `Layout`) fits the bar with `StatusBarFit`
+  (Core): left chips are cut to ~20 characters first, then the right end steps down (pace words,
+  percent pill, PR status chips folded to `PR #n`; the percent never returns over a folded PR),
+  then the left chips are cut further, to `cutFloor` (icon + ~4 characters), and under that drawn
+  as their icon alone (value in the tooltip). A word of 8 characters or fewer is never cut. The
+  checklist count is never cut. The narrowest bar is ~426 pt (minimum window, sidebar expanded,
+  Footprint open); the profiles probe asserts no overflow there, and drives the folded chip's
+  merge confirm (open, then Esc).
 - **How Admiral's messages arrive** — PR watch and the watchdog go through
   `SessionManager.deliver`: a tab launched with Settings → Sessions "Messages from Admiral" on
   (default) carries `crossSessionInbound: "accept"` in its `--settings` file
