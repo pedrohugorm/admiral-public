@@ -1,8 +1,9 @@
 import XCTest
 @testable import AdmiralCore
 
-/// The weekly-usage pills: which Keychain login a profile reads, which plans show them, the
-/// endpoint's body, the pace math, and the per-profile poll state.
+/// The weekly-usage pills: which Keychain login a profile reads, how the endpoint's answer (not
+/// the plan) decides whether they show, the endpoint's body, the pace math, and the per-profile
+/// poll state.
 @MainActor
 final class WeeklyUsageTests: XCTestCase {
     // A whole number of seconds, so `now + left` and back are exact.
@@ -75,16 +76,17 @@ final class WeeklyUsageTests: XCTestCase {
         XCTAssertNil(ClaudeCredential.parse(Data(#"{"other":{}}"#.utf8)))
     }
 
-    func testOnlyMax20xShowsTheWeeklyPills() {
-        func shows(_ data: Data) -> Bool { ClaudeCredential.showsWeeklyUsage(ClaudeCredential.parse(data)) }
-        XCTAssertTrue(shows(credentialJSON(tier: "default_claude_max_20x")))
-        XCTAssertFalse(shows(credentialJSON(tier: "default_claude_max_5x")), "Max 5x")
-        XCTAssertFalse(shows(credentialJSON(tier: "default_claude_ai", subscription: "pro")), "Pro")
-        XCTAssertFalse(shows(credentialJSON(tier: "default_claude_ai", subscription: "team")), "Team")
-        XCTAssertFalse(shows(credentialJSON(tier: "default_claude_ai", subscription: "enterprise")), "Enterprise")
-        XCTAssertFalse(shows(credentialJSON(tier: nil)), "a missing tier")
-        XCTAssertFalse(shows(Data("{".utf8)), "unparseable JSON")
-        XCTAssertFalse(ClaudeCredential.showsWeeklyUsage(nil), "no credential item")
+    /// The plan is a name for the tooltip only; it never decides whether the pills show.
+    func testPlanNames() {
+        func plan(_ tier: String?, _ subscription: String?) -> String? {
+            ClaudeCredential.parse(credentialJSON(tier: tier, subscription: subscription))?.planName
+        }
+        XCTAssertEqual(plan("default_claude_max_20x", "max"), "Max 20x")
+        XCTAssertEqual(plan("default_claude_max_5x", "max"), "Max 5x")
+        XCTAssertEqual(plan("default_raven", "team"), "Team")
+        XCTAssertEqual(plan("default_claude_ai", "pro"), "Pro")
+        XCTAssertEqual(plan(nil, "enterprise"), "Enterprise", "a missing tier")
+        XCTAssertNil(plan(nil, nil), "nothing to name")
     }
 
     // MARK: - Endpoint body
@@ -122,6 +124,17 @@ final class WeeklyUsageTests: XCTestCase {
             "<html>",
         ] {
             XCTAssertNil(WeeklyUsage.parse(Data(body.utf8)), body)
+        }
+    }
+
+    /// Only a JSON object with no `seven_day` (missing or null) says "no weekly limit"; a block
+    /// that does not parse, or a body that is not JSON, is a failed read.
+    func testOnlyAMissingWeekSaysNoWeeklyLimit() {
+        for body in ["{}", #"{"seven_day":null}"#, #"{"five_hour":{"utilization":1,"resets_at":"2026-12-09T15:00:00+00:00"}}"#] {
+            XCTAssertTrue(WeeklyUsage.reportsNoWeek(Data(body.utf8)), body)
+        }
+        for body in [#"{"seven_day":{"utilization":5}}"#, #"{"seven_day":"soon"}"#, "<html>", "[]", ""] {
+            XCTAssertFalse(WeeklyUsage.reportsNoWeek(Data(body.utf8)), body)
         }
     }
 
@@ -225,37 +238,74 @@ final class WeeklyUsageTests: XCTestCase {
         XCTAssertEqual(calls.services, ["Claude Code-credentials-1f39e545", "Claude Code-credentials"])
     }
 
-    func testIneligibleLoginsNeverReachTheEndpoint() async {
-        for credential in [nil, credentialJSON(tier: "default_claude_max_5x"), credentialJSON(tier: nil), Data("x".utf8)] {
+    func testNoLoginNeverReachesTheEndpoint() async {
+        let noToken = credentialJSON(tier: "default_claude_max_20x", token: nil)
+        let emptyToken = credentialJSON(tier: "default_claude_max_20x", token: "")
+        for credential in [nil, noToken, emptyToken, Data("x".utf8)] {
             let calls = Calls()
             let outcome = await poller(credential: credential, body: goodBody, calls: calls).poll(configDir: nil)
             XCTAssertEqual(outcome, .ineligible)
-            XCTAssertTrue(calls.tokens.isEmpty, "the endpoint must not be asked off Max 20x")
+            XCTAssertTrue(calls.tokens.isEmpty, "the endpoint must not be asked without a login")
         }
     }
 
-    func testMax20xReadsTheEndpointWithItsToken() async {
+    /// A Team login (`team` / `default_raven`, as claude stores one) is asked and reads its
+    /// week. Restoring a plan gate in `poll` (Max 20x only) fails here.
+    func testATeamLoginReadsItsWeeklyUsage() async {
         let calls = Calls()
-        let outcome = await poller(credential: credentialJSON(tier: "default_claude_max_20x"), body: goodBody,
-                                   calls: calls).poll(configDir: nil)
-        guard case let .read(usage, plan) = outcome else { return XCTFail("\(outcome)") }
+        let outcome = await poller(credential: credentialJSON(tier: "default_raven", subscription: "team", token: "tok-team"),
+                                   body: goodBody, calls: calls).poll(configDir: "/Users/me/.claude-team")
+        guard case let .read(usage, plan) = outcome else { return XCTFail("a Team login must read: \(outcome)") }
         XCTAssertEqual(usage.utilization, 66.5)
-        XCTAssertEqual(plan, "Max 20x")
-        XCTAssertEqual(calls.tokens, ["tok-123"])
+        XCTAssertEqual(plan, "Team")
+        XCTAssertEqual(calls.tokens, ["tok-team"])
+        var m = UsageMonitor()
+        let at = usage.resetsAt.addingTimeInterval(-3.5 * day)
+        m.record("team", outcome, account: nil, now: at)
+        XCTAssertNotNil(pace(m.usage(for: "team")?.display(now: at)), "the Team profile's pills are drawn")
     }
 
-    func testAnyFailedReadIsUnknownNeverACrash() async {
-        let max = credentialJSON(tier: "default_claude_max_20x")
+    func testAnyPlanReadsTheEndpointWithItsToken() async {
+        let logins: [(Data, String?)] = [
+            (credentialJSON(tier: "default_claude_max_20x"), "Max 20x"),
+            (credentialJSON(tier: "default_claude_max_5x"), "Max 5x"),
+            (credentialJSON(tier: "default_claude_ai", subscription: "pro"), "Pro"),
+            (credentialJSON(tier: nil, subscription: nil), nil),
+        ]
+        for (login, name) in logins {
+            let calls = Calls()
+            let outcome = await poller(credential: login, body: goodBody, calls: calls).poll(configDir: nil)
+            guard case let .read(usage, plan) = outcome else { return XCTFail("\(name ?? "no plan"): \(outcome)") }
+            XCTAssertEqual(usage.utilization, 66.5)
+            XCTAssertEqual(plan, name)
+            XCTAssertEqual(calls.tokens, ["tok-123"])
+        }
+    }
+
+    /// A 200 with no `seven_day` at all: a plan without a weekly limit, hidden, not a failure.
+    func testAnAnswerWithoutTheWeekIsIneligible() async {
+        let team = credentialJSON(tier: "default_raven", subscription: "team")
+        for body in ["{}", #"{"seven_day":null,"five_hour":null}"#, #"{"five_hour":{"utilization":1,"resets_at":"2026-12-09T15:00:00+00:00"}}"#] {
+            let calls = Calls()
+            let outcome = await poller(credential: team, body: body, calls: calls).poll(configDir: nil)
+            XCTAssertEqual(outcome, .ineligible, body)
+            XCTAssertEqual(calls.tokens, ["tok-123"], "asked, and the answer decided")
+        }
+    }
+
+    func testAnyFailedReadIsFailedNeverACrash() async {
+        let team = credentialJSON(tier: "default_raven", subscription: "team")
         let cases: [(Int, String, UsageFailure)] = [
             (401, goodBody, .signedOut), (403, goodBody, .signedOut), (429, goodBody, .unavailable),
-            (500, "oops", .unavailable), (200, "{}", .unavailable), (200, "<html>", .unavailable),
+            (500, "oops", .unavailable), (200, "<html>", .unavailable),
+            (200, #"{"seven_day":{"utilization":5}}"#, .unavailable),
         ]
         for (status, body, why) in cases {
-            let outcome = await poller(credential: max, status: status, body: body, calls: Calls()).poll(configDir: nil)
-            XCTAssertEqual(outcome, .failed(plan: "Max 20x", why: why), "\(status) \(body)")
+            let outcome = await poller(credential: team, status: status, body: body, calls: Calls()).poll(configDir: nil)
+            XCTAssertEqual(outcome, .failed(plan: "Team", why: why), "\(status) \(body)")
         }
-        let silent = await poller(credential: max, body: nil, calls: Calls()).poll(configDir: nil)
-        XCTAssertEqual(silent, .failed(plan: "Max 20x", why: .unavailable), "no answer at all")
+        let silent = await poller(credential: team, body: nil, calls: Calls()).poll(configDir: nil)
+        XCTAssertEqual(silent, .failed(plan: "Team", why: .unavailable), "no answer at all")
     }
 
     /// Only the real app on the real ~/.claude reads logins; every test and probe launch reads none.
@@ -418,18 +468,39 @@ final class WeeklyUsageTests: XCTestCase {
                        "no level from a reading over 30 minutes old")
     }
 
-    func testEligibleWithoutAReadingIsUnknown() {
+    /// A plan without usage data, or a flaky first poll, never draws "Usage unavailable".
+    func testAFailureBeforeAnyReadStaysHidden() {
         var m = UsageMonitor()
-        m.record("team", .failed(plan: "Max 20x", why: .unavailable), account: nil, now: now)
-        XCTAssertEqual(m.usage(for: "team")?.display(now: now), .unknown)
-        XCTAssertNil(m.usage(for: "team")?.display(now: now).pace, "unknown draws no pace")
+        m.record("team", .failed(plan: "Team", why: .unavailable), account: nil, now: now)
+        XCTAssertEqual(m.usage(for: "team")?.display(now: now), .hidden)
+        m.record("team", .failed(plan: "Team", why: .signedOut), account: nil, now: now.addingTimeInterval(300))
+        XCTAssertEqual(m.usage(for: "team")?.display(now: now.addingTimeInterval(300)), .hidden, "still never read")
+        m.record("team", .read(reading(37.5, elapsedDays: 3.5, at: now), plan: "Team"), account: nil, now: now)
+        XCTAssertEqual(level(m.usage(for: "team")?.display(now: now)), .paced, "the first read shows it")
+    }
+
+    /// Once a profile has read, a failure goes unknown (after the kept reading ages out), never hidden.
+    func testAFailureAfterAReadIsUnknown() {
+        var m = UsageMonitor()
+        m.record("team", .read(reading(37.5, elapsedDays: 3.5, at: now), plan: "Team"), account: nil, now: now)
+        let late = now.addingTimeInterval(UsageMonitor.staleAfter + 1)
+        m.record("team", .failed(plan: "Team", why: .unavailable), account: nil, now: late)
+        XCTAssertEqual(m.usage(for: "team")?.display(now: late), .unknown)
+        XCTAssertNil(m.usage(for: "team")?.display(now: late).pace, "unknown draws no pace")
+        // An answer with no week since (a plan change) hides it again, and a failure after that stays hidden.
+        m.record("team", .ineligible, account: nil, now: late)
+        m.record("team", .failed(plan: "Team", why: .unavailable), account: nil, now: late)
+        XCTAssertEqual(m.usage(for: "team")?.display(now: late), .hidden)
     }
 
     /// An expired sign-in (the profile's tabs idle past the token's life) says so, not "could not
     /// be read", and a good poll clears it.
     func testAnExpiredSignInIsToldApartFromAFailedRead() {
         var m = UsageMonitor()
+        m.record("team", .read(reading(10, elapsedDays: 1, at: now), plan: "Max 20x"), account: nil,
+                 now: now.addingTimeInterval(-UsageMonitor.staleAfter - 60))
         m.record("team", .failed(plan: "Max 20x", why: .signedOut), account: nil, now: now)
+        XCTAssertEqual(m.usage(for: "team")?.display(now: now), .unknown)
         let expired = m.usage(for: "team")!
         for help in [expired.paceHelp(profile: "team", now: now) { _ in "x" },
                      expired.percentHelp(profile: "team", now: now) { _ in "x" }] {
@@ -451,9 +522,9 @@ final class WeeklyUsageTests: XCTestCase {
         m.record(nil, .ineligible, account: nil, now: now)
         XCTAssertEqual(m.usage(for: nil)?.display(now: now), .hidden)
         m.record(nil, .read(reading(37.5, elapsedDays: 3.5, at: now), plan: "Max 20x"), account: nil, now: now)
-        XCTAssertEqual(level(m.usage(for: nil)?.display(now: now)), .paced, "moved up to Max 20x (or /login)")
+        XCTAssertEqual(level(m.usage(for: nil)?.display(now: now)), .paced, "the answer now has the week (a new plan, or /login)")
         m.record(nil, .ineligible, account: nil, now: now)
-        XCTAssertEqual(m.usage(for: nil)?.display(now: now), .hidden, "moved down: hidden, not unknown")
+        XCTAssertEqual(m.usage(for: nil)?.display(now: now), .hidden, "no week any more: hidden, not unknown")
         XCTAssertNil(m.usage(for: nil)?.usage, "and its reading is dropped")
     }
 

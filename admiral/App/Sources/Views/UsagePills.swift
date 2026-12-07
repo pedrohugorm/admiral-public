@@ -1,7 +1,7 @@
 import SwiftUI
 import AdmiralCore
 
-/// The status bar's weekly usage on a Max 20x login: the pace (five chevrons, 1–5 lit) and,
+/// The status bar's weekly usage, on any login with usage data: the pace (five chevrons, 1–5 lit) and,
 /// beside it, the percent used, both for the tab's own Claude profile. `StatusBarTrailing`
 /// redraws them against the clock every 30 s, so the projection moves between the 5-minute polls,
 /// and picks how much of them fits (`StatusBarFit.steps`).

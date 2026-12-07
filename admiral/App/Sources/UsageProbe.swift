@@ -3,11 +3,12 @@ import SwiftUI
 import AdmiralCore
 
 /// The weekly-usage pills, for `-probeProfilesUI`: the real status bar drawn at each pace
-/// level, unknown, an expired sign-in, and on a plan off Max 20x (no pills); at every width
+/// level, unknown, an expired sign-in, and a login with no usage data (no pills); at every width
 /// down to the narrowest the window allows, with a PR and a checklist, and the folded PR's
 /// merge confirm opened and closed with Esc; then the app's own `UsageService`, its own 1 s
-/// timer polling fixture logins (default and `team` on Max 20x with different usage,
-/// `personal` on Max 5x), and each tab drawn through the real `DetailView` — never the real
+/// timer polling fixture logins (default on Max 20x and `team` on a Team plan, with different
+/// usage; `personal` on Pro, whose answer has no week; `lapsed` on Max 20x, refused until its
+/// first good read), and each tab drawn through the real `DetailView` — never the real
 /// Keychain or the endpoint. Every case dark and light.
 extension AppModel {
     final class HeightBox { var height: CGFloat? }
@@ -308,8 +309,8 @@ extension AppModel {
         var stale = usage(47.5); stale.readAt = Date().addingTimeInterval(-31 * 60)
         await drawBar("statusbar-usage-stale", tab, stale,
                       expect(stale, profile: "default", pace: "0 of 5 · Usage unavailable", percent: "\u{2014}"))
-        // Off Max 20x: neither pill, not the unknown state.
-        await drawBar("statusbar-usage-ineligible", tab, ProfileUsage(eligible: false),
+        // No usage data (no weekly limit, or never read): neither pill, not the unknown state.
+        await drawBar("statusbar-usage-no-data", tab, ProfileUsage(eligible: false),
                       BarExpectation(pace: nil, percent: nil))
 
         // Widths. The narrowest bar is ~426 pt: the 940 pt minimum window less the expanded
@@ -352,8 +353,8 @@ extension AppModel {
                                 width: 426, dir: dir, check: check)
         await driveMergeConfirm("statusbar-usage-crowded-merge", long, tooFast, pr: pr, conversation: checklist,
                                 width: 760, dir: dir, check: check)
-        // A login off Max 20x with a PR (every non-Max-20x user): the PR keeps its chips longer.
-        await drawBar("statusbar-usage-426-ineligible", long, ProfileUsage(eligible: false), pr: pr,
+        // A login with no usage data, with a PR: the PR keeps its chips longer.
+        await drawBar("statusbar-usage-426-no-data", long, ProfileUsage(eligible: false), pr: pr,
                       conversation: checklist, width: 426,
                       BarExpectation(pace: nil, percent: nil, whole: ["checklist"]))
         await drawBar("statusbar-usage-narrow", tab, usage(47.5), width: 520,
@@ -370,18 +371,22 @@ extension AppModel {
         let day: TimeInterval = 86_400
         let teamDir = ClaudeProfiles.configDir(slug: "team", defaultHome: home).path
         let personalDir = ClaudeProfiles.configDir(slug: "personal", defaultHome: home).path
+        let lockedDir = ClaudeProfiles.configDir(slug: "locked", defaultHome: home).path
         let resets: String = {
             let f = ISO8601DateFormatter()
             f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             return f.string(from: Date().addingTimeInterval(3.5 * day)).replacingOccurrences(of: "Z", with: "+00:00")
         }()
-        func login(_ tier: String, _ token: String) -> Data {
-            Data(#"{"claudeAiOauth":{"accessToken":"\#(token)","subscriptionType":"max","rateLimitTier":"\#(tier)"}}"#.utf8)
+        func login(_ subscription: String, _ tier: String, _ token: String) -> Data {
+            Data(#"{"claudeAiOauth":{"accessToken":"\#(token)","subscriptionType":"\#(subscription)","rateLimitTier":"\#(tier)"}}"#.utf8)
         }
+        // Whether the pills show is the endpoint's answer, not the plan: Max 20x and Team read,
+        // Pro answers with no week, and `locked`'s sign-in is refused until the repoll.
         let logins: [String: Data] = [
-            ClaudeCredential.keychainService(configDir: nil): login("default_claude_max_20x", "fixture-default"),
-            ClaudeCredential.keychainService(configDir: teamDir): login("default_claude_max_20x", "fixture-team"),
-            ClaudeCredential.keychainService(configDir: personalDir): login("default_claude_max_5x", "fixture-personal"),
+            ClaudeCredential.keychainService(configDir: nil): login("max", "default_claude_max_20x", "fixture-default"),
+            ClaudeCredential.keychainService(configDir: teamDir): login("team", "default_raven", "fixture-team"),
+            ClaudeCredential.keychainService(configDir: personalDir): login("pro", "default_claude_ai", "fixture-personal"),
+            ClaudeCredential.keychainService(configDir: lockedDir): login("max", "default_claude_max_20x", "fixture-locked"),
         ]
         /// The profiles are polled at once, off the main actor: every access is locked.
         final class Fixture: @unchecked Sendable {
@@ -399,32 +404,37 @@ extension AppModel {
         self.usage.usePoller(UsagePoller(
             readCredential: { service in fixture.read(service); return logins[service] },
             fetchUsage: { token in
-                guard let used = fixture.fetch(token) else { return (401, Data()) }
+                let used = fixture.fetch(token)
+                // A plan without a weekly limit answers 200 with no week.
+                if token == "fixture-personal" { return (200, Data(#"{"five_hour":null,"seven_day":null}"#.utf8)) }
+                guard let used else { return (401, Data()) }
                 return (200, Data(#"{"seven_day":{"utilization":\#(used.rounded()),"utilization_precise":\#(used),"resets_at":"\#(resets)","five_hour":null},"extra_usage":null}"#.utf8))
             }))
         check("the probe polls fixture logins", !self.usage.readsRealLogins, "readsRealLogins=false")
 
-        // The model's own tabs: three profiles, a custom-model tab and a shell.
+        // The model's own tabs: four profiles, a custom-model tab and a shell.
         var onDefault = AgentSession(callsign: "usage-default", cwd: tab.cwd, gitBranch: "feature/ABC-1")
         onDefault.customName = "admiral-dev"
         var onTeam = AgentSession(callsign: "usage-team", cwd: tab.cwd, gitBranch: "feature/ABC-1")
         onTeam.claudeProfile = "team"; onTeam.customName = "phi-lookup"
         var onPersonal = AgentSession(callsign: "usage-personal", cwd: tab.cwd, gitBranch: "feature/ABC-1")
         onPersonal.claudeProfile = "personal"; onPersonal.customName = "side-project"
+        var onLocked = AgentSession(callsign: "usage-locked", cwd: tab.cwd, gitBranch: "feature/ABC-1")
+        onLocked.claudeProfile = "locked"; onLocked.customName = "client-audit"
         var custom = AgentSession(callsign: "usage-kimi", cwd: tab.cwd, gitBranch: "feature/ABC-1")
         custom.providerID = "kimi"; custom.providerName = "Kimi"; custom.customName = "kimi-tab"
         var bash = AgentSession(callsign: "usage-shell", agentType: AgentType(id: "bash", displayName: "Bash",
                                 executableName: "zsh", defaultArgs: ["-il"], symbolName: "terminal"),
                                 cwd: NSHomeDirectory())
         bash.customName = "shell"
-        let mine = [onDefault, onTeam, onPersonal, custom, bash]
+        let mine = [onDefault, onTeam, onPersonal, onLocked, custom, bash]
         for t in mine { self.sessions.register(t, handle: nil) }
 
         // The app's own timer, not a call from here: one poll per distinct profile, waited for
         // (up to 5 s) until each is recorded.
         var redraws = 0
         let watch = self.objectWillChange.sink { _ in redraws += 1 }
-        let profiles: Set<String?> = [nil, "team", "personal"]
+        let profiles: Set<String?> = [nil, "team", "personal", "locked"]
         let deadline = Date().addingTimeInterval(5)
         while Set(self.usage.readings.keys) != profiles, Date() < deadline {
             try? await Task.sleep(for: .milliseconds(100))
@@ -432,17 +442,24 @@ extension AppModel {
         watch.cancel()
         check("the app's own timer polls every open profile", Set(self.usage.readings.keys) == profiles,
               self.usage.readings.keys.map { $0 ?? "default" }.sorted().joined(separator: ", "))
-        check("one poll per distinct profile", fixture.services.count == 3, fixture.services.joined(separator: ", "))
+        check("one poll per distinct profile", fixture.services.count == 4, fixture.services.joined(separator: ", "))
         check("each profile reads its own login",
               Set(fixture.services) == Set(logins.keys), fixture.services.joined(separator: ", "))
-        check("the endpoint is asked only for Max 20x logins",
-              fixture.tokens.sorted() == ["fixture-default", "fixture-team"], fixture.tokens.joined(separator: ", "))
+        check("the endpoint is asked for every login, whatever its plan",
+              fixture.tokens.sorted() == ["fixture-default", "fixture-locked", "fixture-personal", "fixture-team"],
+              fixture.tokens.joined(separator: ", "))
         check("a new reading redraws the app's views", redraws > 0, "\(redraws) changes")
         check("no second poll within 5 minutes", self.usage.tick() == nil, "nothing due")
         check("a custom-model tab shows no usage", self.usage.reading(for: custom) == nil, "kimi")
         check("a shell tab shows no usage", self.usage.reading(for: bash) == nil, "zsh")
-        check("the Max 5x profile shows no usage", self.usage.reading(for: onPersonal)?.display(now: Date()) == .hidden,
+        check("the Team profile shows its usage", self.usage.reading(for: onTeam)?.display(now: Date()).pace != nil,
+              String(describing: self.usage.reading(for: onTeam)))
+        check("a profile whose answer has no week shows no usage",
+              self.usage.reading(for: onPersonal)?.display(now: Date()) == .hidden,
               String(describing: self.usage.reading(for: onPersonal)))
+        check("a refused first poll shows no usage, not \u{201C}Usage unavailable\u{201D}",
+              self.usage.reading(for: onLocked)?.display(now: Date()) == .hidden,
+              String(describing: self.usage.reading(for: onLocked)))
 
         /// Selects `t` and draws the real detail pane (its status bar at the bottom), dark and light.
         func drawTab(_ name: String, _ t: AgentSession, _ e: BarExpectation) async {
@@ -457,33 +474,42 @@ extension AppModel {
                 }
             }
         }
-        func expect(_ t: AgentSession, pace: String?, percent: String?, account: String?) -> BarExpectation {
+        func expect(_ t: AgentSession, pace: String?, percent: String?, plan: String, account: String?) -> BarExpectation {
             guard let u = self.usage.reading(for: t), pace != nil else { return BarExpectation(pace: pace, percent: percent) }
             let profile = t.claudeProfile ?? ClaudeProfiles.defaultName
             var e = BarExpectation(pace: pace, percent: percent,
                                    paceHelp: u.paceHelp(profile: profile, now: Date(), formatDate: UsagePills.resetText),
                                    percentHelp: u.percentHelp(profile: profile, now: Date(), formatDate: UsagePills.resetText),
-                                   helpNames: ["\u{201C}\(profile)\u{201D}", "Max 20x"])
+                                   helpNames: ["\u{201C}\(profile)\u{201D}", plan])
             if let account { e.helpNames.append(account) }
             return e
         }
         await drawTab("statusbar-usage-tab-default", onDefault,
-                      expect(onDefault, pace: "3 of 5 · Ideal · ends ~95%", percent: "47.5%", account: "me@example.com"))
+                      expect(onDefault, pace: "3 of 5 · Ideal · ends ~95%", percent: "47.5%", plan: "Max 20x",
+                             account: "me@example.com"))
         await drawTab("statusbar-usage-tab-team", onTeam,
-                      expect(onTeam, pace: "5 of 5 · Too fast · max 1.8d early", percent: "67.3%", account: "me@team.example"))
+                      expect(onTeam, pace: "5 of 5 · Too fast · max 1.8d early", percent: "67.3%", plan: "Team",
+                             account: "me@team.example"))
         await drawTab("statusbar-usage-tab-personal", onPersonal, BarExpectation(pace: nil, percent: nil))
+        await drawTab("statusbar-usage-tab-locked", onLocked, BarExpectation(pace: nil, percent: nil))
         await drawTab("statusbar-usage-tab-custom", custom, BarExpectation(pace: nil, percent: nil))
         await drawTab("statusbar-usage-tab-shell", bash, BarExpectation(pace: nil, percent: nil))
 
-        // Five minutes on, the default profile's usage has moved: the app's next poll changes its
-        // level and leaves team's alone.
+        // Five minutes on, the default profile's usage has moved and `locked` has signed in
+        // again: the app's next poll changes default's level, leaves team's alone, and shows
+        // locked's pills at its first good read.
         fixture.setUsed("fixture-default", 22.5)
+        fixture.setUsed("fixture-locked", 37.5)
         await self.usage.tick(now: Date().addingTimeInterval(UsageMonitor.pollInterval))?.value
-        check("the repoll asks each profile once more", fixture.services.count == 6, "\(fixture.services.count) reads")
+        check("the repoll asks each profile once more", fixture.services.count == 8, "\(fixture.services.count) reads")
         await drawTab("statusbar-usage-tab-default-repolled", onDefault,
-                      expect(onDefault, pace: "1 of 5 · Slow · ends ~45%", percent: "22.5%", account: "me@example.com"))
+                      expect(onDefault, pace: "1 of 5 · Slow · ends ~45%", percent: "22.5%", plan: "Max 20x",
+                             account: "me@example.com"))
         await drawTab("statusbar-usage-tab-team-repolled", onTeam,
-                      expect(onTeam, pace: "5 of 5 · Too fast · max 1.8d early", percent: "67.3%", account: "me@team.example"))
+                      expect(onTeam, pace: "5 of 5 · Too fast · max 1.8d early", percent: "67.3%", plan: "Team",
+                             account: "me@team.example"))
+        await drawTab("statusbar-usage-tab-locked-read", onLocked,
+                      expect(onLocked, pace: "2 of 5 · Paced · ends ~75%", percent: "37.5%", plan: "Max 20x", account: nil))
 
         self.sessions.selectedID = nil
         for t in mine { self.sessions.delete(t.id) }

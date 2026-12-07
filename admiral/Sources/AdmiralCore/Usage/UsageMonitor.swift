@@ -1,16 +1,19 @@
 import Foundation
 
-/// What one poll of a profile found.
+/// What one poll of a profile found. The endpoint's answer decides, never the plan: any login
+/// whose answer carries the week's usage shows the pills.
 public enum UsagePollOutcome: Equatable, Sendable {
-    /// No login, or a login not on Max 20x: the pills are hidden and the endpoint was not asked.
+    /// No login (the endpoint was not asked), or the endpoint answered with no weekly usage at
+    /// all (a plan without a weekly limit): the pills are hidden.
     case ineligible
-    /// On Max 20x, and the endpoint answered with the week's usage.
+    /// The endpoint answered with the week's usage.
     case read(WeeklyUsage, plan: String?)
-    /// On Max 20x, but the usage could not be read (a refused request, a body without `seven_day`).
+    /// The usage could not be read: a refused request, no answer, a `seven_day` block that does
+    /// not parse. Hidden until the profile has read once (`UsageMonitor.record`), unknown after.
     case failed(plan: String?, why: UsageFailure)
 }
 
-/// Why a Max 20x profile's usage could not be read, for the unknown pill's tooltip.
+/// Why a profile's usage could not be read, for the unknown pill's tooltip.
 public enum UsageFailure: Equatable, Sendable {
     /// 401 or 403: the login's access token has expired. Claude Code renews it only while it
     /// runs, so a profile whose tabs sat idle for hours stays here until claude next runs on it.
@@ -35,9 +38,9 @@ public enum UsageFailure: Equatable, Sendable {
     }
 }
 
-/// One poll of one profile: read its login from the Keychain, decide the plan, and only on
-/// Max 20x ask the endpoint. Both reads are injected, so tests and probes use fixtures and never
-/// touch the real Keychain or the network.
+/// One poll of one profile: read its login from the Keychain and, for any login with an access
+/// token, ask the endpoint; its answer decides whether the pills show. Both reads are injected,
+/// so tests and probes use fixtures and never touch the real Keychain or the network.
 public struct UsagePoller: Sendable {
     /// Whether these reads are the real Keychain and endpoint (the App's `.live`). The profiles
     /// probe asserts an isolated launch never polls with one.
@@ -69,24 +72,28 @@ public struct UsagePoller: Sendable {
         return !isolated || environment["ADMIRAL_USAGE_LIVE"] == "1"
     }
 
-    /// `configDir` is the profile's `CLAUDE_CONFIG_DIR` (nil = the default login).
+    /// `configDir` is the profile's `CLAUDE_CONFIG_DIR` (nil = the default login). Any plan is
+    /// asked: a 200 with the week's usage reads, a 200 with no `seven_day` at all is a plan
+    /// without a weekly limit (hidden), anything else failed.
     public func poll(configDir: String?) async -> UsagePollOutcome {
         let service = ClaudeCredential.keychainService(configDir: configDir)
-        let credential = await readCredential(service).flatMap(ClaudeCredential.parse)
-        guard let credential, ClaudeCredential.showsWeeklyUsage(credential) else { return .ineligible }
+        guard let credential = await readCredential(service).flatMap(ClaudeCredential.parse) else { return .ineligible }
+        let plan = credential.planName
         let response = await fetchUsage(credential.accessToken)
-        guard let response, response.status == 200, let usage = WeeklyUsage.parse(response.body) else {
-            return .failed(plan: credential.planName, why: UsageFailure(status: response?.status))
+        guard let response, response.status == 200 else {
+            return .failed(plan: plan, why: UsageFailure(status: response?.status))
         }
-        return .read(usage, plan: credential.planName)
+        if let usage = WeeklyUsage.parse(response.body) { return .read(usage, plan: plan) }
+        return WeeklyUsage.reportsNoWeek(response.body) ? .ineligible : .failed(plan: plan, why: .unavailable)
     }
 }
 
 /// What the status bar shows for a profile at a moment.
 public enum UsageDisplay: Equatable, Sendable {
-    /// Not on Max 20x (or not read yet): neither pill.
+    /// No usage data for this login (no login, no weekly limit, never read yet): neither pill.
     case hidden
-    /// On Max 20x, but no reading to trust: no chevron lit, "Usage unavailable", "—".
+    /// The profile has read before, but there is no reading to trust now: no chevron lit,
+    /// "Usage unavailable", "—".
     case unknown
     case known(UsagePace)
 
@@ -120,8 +127,9 @@ public struct ProfileUsage: Equatable, Sendable {
     }
 
     /// The pills at `now`, and the one place that decides whether they are drawn at all (the
-    /// status bar asks this): hidden off Max 20x; unknown with no reading, a reading older than
-    /// `UsageMonitor.staleAfter`, or one whose week is over; else the pace, projected to `now`.
+    /// status bar asks this): hidden for a login with no usage data (`eligible` false); unknown
+    /// with no reading, a reading older than `UsageMonitor.staleAfter`, or one whose week is
+    /// over; else the pace, projected to `now`.
     public func display(now: Date) -> UsageDisplay {
         guard eligible else { return .hidden }
         guard let usage, let readAt, now.timeIntervalSince(readAt) <= UsageMonitor.staleAfter,
@@ -203,7 +211,9 @@ public struct UsageMonitor: Equatable, Sendable {
     }
 
     /// Records a poll's outcome. A failure keeps the last good reading (it ages out by
-    /// `staleAfter`); a login that left Max 20x drops it.
+    /// `staleAfter`); an answer with no usage data, or a lost login, drops it. A failure on a
+    /// profile that has not read since it was last ineligible (or ever) stays hidden: a plan
+    /// without usage data, or a flaky first poll, never draws "Usage unavailable".
     public mutating func record(_ profile: String?, _ outcome: UsagePollOutcome, account: String?, now: Date) {
         inFlight.remove(profile)
         var entry = profiles[profile] ?? ProfileUsage(eligible: false)
@@ -218,7 +228,8 @@ public struct UsageMonitor: Equatable, Sendable {
             entry.readAt = now
             entry.failure = nil
         case let .failed(plan, why):
-            entry.eligible = true
+            // `eligible` is left as it was: true only after a read, so a never-read profile
+            // stays hidden and one that has read goes unknown (then stale).
             entry.plan = plan
             entry.failure = why
         }

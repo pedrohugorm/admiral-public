@@ -3,6 +3,7 @@ import Foundation
 
 /// The Claude login a config dir holds: what claude keeps in the Keychain as JSON
 /// (`{"claudeAiOauth":{"accessToken":…,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x",…}}`).
+/// Team logins read `"subscriptionType":"team","rateLimitTier":"default_raven"`.
 /// Each Claude profile has its own item, so the usage, the plan and the pace are per profile.
 /// The token is only ever handed to the usage request: never logged, never written anywhere.
 public struct ClaudeCredential: Equatable, Sendable {
@@ -43,21 +44,15 @@ public struct ClaudeCredential: Equatable, Sendable {
                                 rateLimitTier: oauth["rateLimitTier"] as? String)
     }
 
-    /// Whether the weekly pace and percent pills apply: only on the top plan, Max 20x. Pro,
-    /// Max 5x, Team, Enterprise, a missing tier and no login at all show nothing, and their
-    /// usage is never asked for.
-    public static func showsWeeklyUsage(_ credential: ClaudeCredential?) -> Bool {
-        credential?.isMax20x == true
-    }
-
-    /// The plan's name for a tooltip ("Max 20x"); nil when the tier says nothing we know.
+    /// The plan's name for a tooltip ("Max 20x", "Max 5x", else the subscription capitalized:
+    /// "Team", "Pro"); nil when neither says anything. A name only: whether the pills show is
+    /// decided by the usage endpoint's answer (`UsagePoller.poll`), never by the plan.
     public var planName: String? {
         if isMax20x { return "Max 20x" }
         if tier.contains("max_5x") { return "Max 5x" }
         return subscriptionType.map { $0.prefix(1).uppercased() + $0.dropFirst() }
     }
 
-    /// The one test for the top plan: the gate and the plan's name both read it.
     private var isMax20x: Bool { tier.contains("max_20x") }
 
     private var tier: String { rateLimitTier?.lowercased() ?? "" }

@@ -15,7 +15,7 @@ struct StatusBar: View {
     /// Drives the merge-confirm popover — owned by the model so the ⇧⌘M command can open it too.
     @Binding var confirmingMerge: Bool
     /// The weekly usage of this tab's Claude profile (`UsageService.reading(for:)`); nil, or a
-    /// login off Max 20x, shows no usage pills.
+    /// login with no usage data, shows no usage pills.
     var usage: ProfileUsage? = nil
     @State private var showingTeam = false
     @Environment(\.statusBarRecorder) private var recorder
@@ -68,8 +68,9 @@ struct StatusBar: View {
                     .accessibilityIdentifier("status-checklist")
                     .layoutValue(key: StatusBarRole.self, value: "checklist")
             }
-            // The PR chips, then the weekly pace and percent of this tab's own profile (a
-            // Max 20x login only), at the right end. Whether they show is Core's call.
+            // The PR chips, then the weekly pace and percent of this tab's own profile (any
+            // login whose usage endpoint reports a week), at the right end. Whether they show
+            // is Core's call.
             let shownUsage = usage.flatMap { $0.display(now: Date()) == .hidden ? nil : $0 }
             if prStatus != nil || shownUsage != nil {
                 StatusBarTrailing(pr: prStatus, usage: shownUsage,
@@ -154,7 +155,7 @@ struct StatusBar: View {
 /// so the pace's projection moves between polls.
 struct StatusBarTrailing: View {
     let pr: PRStatus?
-    /// A Max 20x login's usage; nil draws no pills.
+    /// The profile's weekly usage; nil draws no pills.
     let usage: ProfileUsage?
     let profile: String
     @Binding var confirmingMerge: Bool

@@ -25,7 +25,7 @@ final class AppModel: ObservableObject {
     /// Prompts sent to new tabs on a cron; the `schedule_*` tools drive it too.
     let scheduler: SchedulerService
     /// The weekly usage of each Claude profile with an open tab (the status bar's pace and
-    /// percent pills, on Max 20x only).
+    /// percent pills, on any login whose usage endpoint reports a week).
     let usage: UsageService
     /// Held while this instance runs the support folder's schedules (`SchedulerLock`): a dev
     /// build beside the installed app must not open every run a second time.

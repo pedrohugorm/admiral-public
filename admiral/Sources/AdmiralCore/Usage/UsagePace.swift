@@ -25,6 +25,14 @@ public struct WeeklyUsage: Equatable, Sendable {
         return WeeklyUsage(utilization: used, resetsAt: resetsAt)
     }
 
+    /// Whether the body says the login has no weekly usage at all: a JSON object whose
+    /// `seven_day` is missing or null (a plan without a weekly limit). A `seven_day` block that
+    /// does not parse, or a body that is not a JSON object, is a failed read instead.
+    public static func reportsNoWeek(_ data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return root["seven_day"] == nil || root["seven_day"] is NSNull
+    }
+
     private static func number(_ value: Any?) -> Double? {
         guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
         return n.doubleValue
