@@ -7,7 +7,8 @@ import AdmiralCore
 /// folders, no extra profiles at all), the New Session form (default, and a profile chosen with a
 /// folder it refuses), and the bottom bar's pill. Then the New form's create path is driven
 /// with a profile and the tab is checked to run under it. Last, the bottom bar's weekly-usage
-/// pills at every pace level and per profile, from fixture logins (`UsageProbe.swift`).
+/// pills at every pace level and per profile, from fixture logins (`UsageProbe.swift`). Before
+/// those, Settings → Workspaces and the New form's Workspace menu (`WorkspacesProbe.swift`).
 ///
 /// Run it isolated twice over: `ADMIRAL_SUPPORT_DIR` (the profile list) AND `-uiTestClaudeHome
 /// <tmp>/.claude` (the fixture accounts, and where the launched tab's config dir goes), or it
@@ -266,6 +267,9 @@ extension AppModel {
                   && listed.contains("use: Work repos — the company Team plan")
                   && listed.contains("use: Side projects on my own Pro plan"),
                   listed.replacingOccurrences(of: "\n", with: " | "))
+
+            // Settings → Workspaces and the New form's Workspace menu (WorkspacesProbe.swift).
+            await self.drawWorkspaces(home: home, dir: dir, check: check)
 
             // The weekly-usage pills at the status bar's right end, per profile (UsageProbe.swift).
             await self.drawUsagePills(home: home, dir: dir, check: check) { name, view, size, dark, inspect in

@@ -44,6 +44,9 @@ final class AppModel: ObservableObject {
     let acpAgentStore: AcpAgentStore
     /// What each agent last advertised (mode, model, …) — Settings → Agents' "Starting options".
     let acpOptionCatalogStore: AcpOptionCatalogStore
+    /// Settings → Workspaces: the named folders New Session offers, in the support dir (so an
+    /// isolated run has its own). Shared with the manager, whose commission marks a trusted one.
+    let workspaceStore: WorkspaceStore
     /// The latest composer option pick per tab: an earlier pick's refusal arriving after a newer
     /// pick is not shown (`setACPConfigOption`).
     var acpOptionPicks: [UUID: Int] = [:]
@@ -923,6 +926,10 @@ final class AppModel: ObservableObject {
         manager.acceptPeerMessages = { launchStore.load().acceptsPeerMessages }
         // Settings → Profiles, before restore: a restored tab's profile folder rule applies.
         manager.claudeProfileStore = ClaudeProfileStore(supportDir: manager.supportDir)
+        // Settings → Workspaces, before restore: a restored tab in a trusted one is marked too.
+        let workspaceStore = WorkspaceStore(supportDir: manager.supportDir)
+        manager.workspaceStore = workspaceStore
+        self.workspaceStore = workspaceStore
         // The `admiral` mod goes into every claude tab; the redaction flag follows the setting.
         // Set before restore, which launches the saved tabs.
         manager.modDir = realRecipe ? AppModel.installMod(supportDir: manager.supportDir) : nil
@@ -994,6 +1001,10 @@ final class AppModel: ObservableObject {
             .store(in: &bag)
         bridge.isWatchdogWatching = { [weak self] sid in self?.isWatchdogWatching(sid) ?? false }
         groupStore.objectWillChange
+            .sink { [weak self] in self?.objectWillChange.send() }
+            .store(in: &bag)
+        // A workspace_* tool changing the list redraws the New form and Settings → Workspaces.
+        workspaceStore.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &bag)
         // Any path that picks a tab (a notification click, a new or forked tab, a run opened

@@ -4,7 +4,9 @@ import AdmiralCore
 /// The Settings sheet (feature 1e), laid out like the Schedules sheet: a category list on the
 /// left, the chosen section on the right under its title. Closed by Close in its `SheetFooter`
 /// (or Esc): every setting applies as it changes, so closing loses nothing.
-/// Wired: Appearance (theme), Sessions (launch options), Agents (ACP agents), Watchdog (goals + the watchdog's rules),
+/// Wired: Appearance (theme), Sessions (launch options), Workspaces (named folders New Session
+/// offers, and whether Claude Code trusts them), Profiles (Claude accounts), Agents (ACP agents),
+/// Watchdog (goals + the watchdog's rules),
 /// Tickets (patterns + Jira connector), Bridge & API (server/port/scratch tabs), Notifications,
 /// Experimental Features (the config's feature flags). Shortcuts remains a placeholder.
 ///
@@ -21,7 +23,8 @@ struct SettingsWindow: View {
     }
 
     enum SettingsSection: String, CaseIterable, Identifiable {
-        case appearance = "Appearance", sessions = "Sessions", profiles = "Profiles", agents = "Agents",
+        case appearance = "Appearance", sessions = "Sessions", workspaces = "Workspaces", profiles = "Profiles",
+             agents = "Agents",
              watchdog = "Watchdog", tickets = "Tickets", bridge = "Bridge & API",
              notifications = "Notifications", experimental = "Experimental Features",
              shortcuts = "Shortcuts"
@@ -32,6 +35,7 @@ struct SettingsWindow: View {
             switch self {
             case .appearance: return ("circle.lefthalf.filled", "How Admiral looks.")
             case .sessions: return ("terminal", "How new tabs launch, and what bash tabs reopen.")
+            case .workspaces: return ("folder", "Folders you open tabs in, picked by name in New Session.")
             case .profiles: return ("person.crop.circle", "Claude accounts tabs can run under, and where.")
             case .agents: return ("shippingbox","ACP agents tabs can run on — on this Mac or elsewhere.")
             case .watchdog: return ("eye", "Goal nudges, the watchdog, and the rules it follows.")
@@ -128,6 +132,8 @@ struct SettingsWindow: View {
         switch section {
         case .sessions:
             SessionLaunchView(store: model.launchOptionsStore, bashRestoreStore: model.bashRestoreStore)
+        case .workspaces:
+            WorkspacesSettingsView(store: model.workspaceStore)
         case .profiles:
             ProfilesSettingsView()
         case .agents:

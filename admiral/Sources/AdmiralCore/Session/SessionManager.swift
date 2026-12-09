@@ -59,6 +59,10 @@ public final class SessionManager: ObservableObject {
     /// Settings → Profiles. Consulted at every commission so a profile's folder restriction
     /// holds on every path into a tab (New form, restore, reload, fork). Nil = no restrictions.
     public var claudeProfileStore: ClaudeProfileStore?
+    /// Settings → Workspaces. Consulted at every commission: a claude tab opened in a trusted
+    /// workspace's folder is marked trusted in its profile's `.claude.json` before spawn.
+    /// Nil = no workspaces (tests, direct spawns): nothing is marked.
+    public var workspaceStore: WorkspaceStore?
     private let executablePath: String
     /// Environment entries injected into every spawned agent (notably a full PATH, so
     /// a Finder-launched app's node-based `claude` can find `node` and its tools).
@@ -341,7 +345,8 @@ public final class SessionManager: ObservableObject {
     ///   flag, so claude's own defaults decide. Only a managed claude session can carry them.
     /// - `clientTools`: an API tool tab. Before spawn, the absolute cwd is marked trusted
     ///   in `~/.claude.json` so Claude Code does not block on the workspace trust dialog.
-    ///   Nil (every other tab) does not touch that file.
+    ///   Nil (every other tab) does not touch that file, unless `cwd` is a trusted saved
+    ///   workspace's folder (`marksFolderTrusted`) — then the tab's profile's file is marked.
     @discardableResult
     public func commission(
         callsign: String, cwd: String, agentType: AgentType? = nil,
@@ -559,13 +564,14 @@ public final class SessionManager: ObservableObject {
             args[args.count - 1] += " --plugin-dir \(ShellQuote.single(modDir))"
         }
 
-        // API tool tab only. Claude Code shows the workspace trust dialog before it
-        // writes a session file or starts MCP, and that dialog hangs /v1/messages
-        // until turnTimeout. The HTTP client's admiral_cwd is an explicit trust
-        // signal for this folder for this session, so the flag is on disk before
-        // spawn. A normal commission (fleet tabs, the New form) does not write it.
-        // A corrupt config is left untouched and the spawn still happens.
-        if clientTools != nil {
+        // Claude Code shows the workspace trust dialog before it writes a session file or
+        // starts MCP. Two things say this folder is trusted, and then the flag is on disk
+        // before spawn, in the .claude.json of the profile the tab runs under: an API tool
+        // tab (the dialog would hang /v1/messages until turnTimeout; the HTTP client's
+        // admiral_cwd is the trust signal), and a claude tab in a saved workspace's folder
+        // with Trust in Claude Code on. Any other commission does not write it. A corrupt
+        // config is left untouched and the spawn still happens.
+        if marksFolderTrusted(cwd: cwd, managed: managesSessionID, clientTools: clientTools != nil) {
             ClaudeProjectTrust.ensureAccepted(
                 cwd: cwd, claudeConfigURL: ClaudeProfiles.globalConfigURL(slug: claudeProfile, defaultHome: claudeHome))
         }
@@ -597,6 +603,13 @@ public final class SessionManager: ObservableObject {
             await MainActor.run { self?.update(id) { $0.gitBranch = branch } }
         }
         return session
+    }
+
+    /// Whether a commission in `cwd` marks the folder trusted for claude: always for an API tool
+    /// tab; for any other claude tab only when `cwd` is a saved workspace's folder with Trust in
+    /// Claude Code on. A shell (`managed` false) never — it has no claude to ask.
+    func marksFolderTrusted(cwd: String, managed: Bool, clientTools: Bool) -> Bool {
+        clientTools || (managed && workspaceStore?.trusts(cwd: cwd) == true)
     }
 
     /// A tab's name from what the caller passed: sanitized, else the working-dir folder, else a

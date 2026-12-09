@@ -593,8 +593,8 @@ private struct Badge: View {
 }
 
 /// System Settings' inset list: rows on the content fill inside a hairline border, with a
-/// footer bar for `+`/`−`.
-private struct BorderedList<Rows: View, Footer: View>: View {
+/// footer bar for `+`/`−`. Shared by Settings → Profiles and Settings → Workspaces.
+struct BorderedList<Rows: View, Footer: View>: View {
     @ViewBuilder let rows: Rows
     @ViewBuilder let footer: Footer
 
@@ -610,7 +610,7 @@ private struct BorderedList<Rows: View, Footer: View>: View {
     }
 }
 
-private struct ListFooterButton: View {
+struct ListFooterButton: View {
     let symbol: String
     let help: String
     let id: String

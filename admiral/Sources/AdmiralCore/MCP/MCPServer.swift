@@ -45,7 +45,55 @@ public struct MCPServer {
     /// `group_*` tools (only while `features.groups` is on — `bridge.groups != nil`).
     public static func tools(guidance goalWritingGuidance: String, groups: Bool = false) -> [[String: Any]] {
         baseTools(guidance: goalWritingGuidance) + (groups ? groupTools : []) + acpAgentTools + profileTools
+            + workspaceTools
     }
+
+    /// Settings → Workspaces over MCP. Like the ACP agent tools, never served to an ACP agent's
+    /// tab: a workspace can mark folders on this Mac trusted for Claude Code.
+    public static let workspaceToolNames: Set<String> = [
+        "workspace_list", "workspace_add", "workspace_update", "workspace_remove",
+    ]
+
+    static let workspaceTools: [[String: Any]] = {
+        func schema(_ props: [String: Any], required: [String]) -> [String: Any] {
+            ["type": "object", "properties": props, "required": required]
+        }
+        let trusted: [String: Any] = [
+            "type": "boolean",
+            "description": "Trust in Claude Code: claude tabs opened in this folder, under any profile, skip "
+                + "\u{201C}Do you trust this folder?\u{201D}. Default true when adding.",
+        ]
+        let name: [String: Any] = ["type": "string", "description": "The workspace's name (case doesn't matter)."]
+        return [
+            ["name": "workspace_list",
+             "description": "Every saved workspace (Settings \u{2192} Workspaces), in Settings order: the named "
+                 + "folders the user opens tabs in. Each entry: name, folder, whether the folder exists on "
+                 + "this Mac, and whether Claude Code trusts it. Pass a folder as `cwd` to commission.",
+             "inputSchema": schema([:], required: [])],
+            ["name": "workspace_add",
+             "description": explicitAskOnly + "save a workspace \u{2014} never on your own initiative. Saves a "
+                 + "folder on this Mac under a unique name; the name defaults to the folder's own. The folder "
+                 + "must exist.",
+             "inputSchema": schema([
+                 "folder": ["type": "string", "description": "An existing folder on this Mac (~ allowed)."],
+                 "name": ["type": "string", "description": "Unique name; default the folder's name."],
+                 "trusted": trusted,
+             ], required: ["folder"])],
+            ["name": "workspace_update",
+             "description": explicitAskOnly + "change a workspace \u{2014} never on your own initiative. Renames "
+                 + "it, points it at another folder, or changes its trust; only the fields given change.",
+             "inputSchema": schema([
+                 "name": name,
+                 "new_name": ["type": "string", "description": "Rename it (must be unique)."],
+                 "folder": ["type": "string", "description": "Point it at another existing folder."],
+                 "trusted": trusted,
+             ], required: ["name"])],
+            ["name": "workspace_remove",
+             "description": explicitAskOnly + "remove a workspace \u{2014} never on your own initiative. Forgets "
+                 + "it; the folder and any tabs open in it are untouched.",
+             "inputSchema": schema(["name": name], required: ["name"])],
+        ]
+    }()
 
     /// Settings → Profiles over MCP: read-only. Profiles are made, changed and signed in only in
     /// Settings. Like the ACP agent tools, never served to an ACP agent's tab.
@@ -579,6 +627,7 @@ public struct MCPServer {
                 tools.removeAll {
                     let n = $0["name"] as? String ?? ""
                     return Self.acpAgentToolNames.contains(n) || Self.profileToolNames.contains(n)
+                        || Self.workspaceToolNames.contains(n)
                 }
             }
             return Self.result(id: id, value: ["tools": tools])
@@ -659,7 +708,8 @@ public struct MCPServer {
         if name.hasPrefix("schedule_"), me.backend.isACP {
             return .failure("schedules can't target ACP agents yet")
         }
-        if Self.acpAgentToolNames.contains(name) || Self.profileToolNames.contains(name), me.backend.isACP {
+        if Self.acpAgentToolNames.contains(name) || Self.profileToolNames.contains(name)
+            || Self.workspaceToolNames.contains(name), me.backend.isACP {
             return .failure("\(name) is not available to an ACP agent's tab")
         }
         // An unknown target falls through, so the tool itself answers "no station".
@@ -776,6 +826,16 @@ public struct MCPServer {
             return bridge.deleteAcpAgent(named: str(args, "name"))
         case "profile_list":
             return bridge.listProfiles()
+        case "workspace_list":
+            return bridge.listWorkspaces()
+        case "workspace_add":
+            return bridge.addWorkspace(folder: str(args, "folder"), name: args["name"] as? String,
+                                       trusted: args["trusted"] as? Bool)
+        case "workspace_update":
+            return bridge.updateWorkspace(named: str(args, "name"), newName: args["new_name"] as? String,
+                                          folder: args["folder"] as? String, trusted: args["trusted"] as? Bool)
+        case "workspace_remove":
+            return bridge.removeWorkspace(named: str(args, "name"))
         case "session_status":
             return bridge.sessionStatus(callsign: str(args, "callsign"))
         case "focus":

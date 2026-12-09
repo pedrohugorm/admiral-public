@@ -131,7 +131,17 @@ open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/bu
                                   # widths down to 426 pt with a PR + checklist (one line, no overflow), a PR chip click, the folded
                                   # chip's merge confirm (open + Esc), and the app's own UsageService timer polling 4 profiles
                                   # (fixture logins: Max 20x, Team, a Pro answer with no week, a refused first poll), drawn through DetailView
+                                  # and Workspaces (WorkspacesProbe.swift): Settings → Workspaces (empty, list, missing folder, Add sheet
+                                  # incl. name taken, Remove confirm), the New form's Workspace menu / Other folder / bash form, the
+                                  # workspace_* tool texts, and a real commission under a profile trusting the folder in that profile's
+                                  # .claude.json only (an untrusted workspace writes nothing)
 ```
+
+`WorkspacesUITests` drives the same flows on the real window (add/rename/untrust/remove, Other folder
+saved on Create, menu pick/⌘O/Esc/Manage). Run it only under another bundle id, so XCTest's
+terminate-before-launch can never reach the installed Admiral:
+`xcodebuild test … -only-testing:AdmiralUITests/WorkspacesUITests PRODUCT_BUNDLE_IDENTIFIER=com.pedro.admiral.wstest`
+(it needs macOS Automation Mode, which asks for a password the first time).
 
 `-probeTitlebar` guards a **silent** regression: the header looks right, its buttons work, and
 dragging it doesn't move the window. The window server does that drag, from a region AppKit
@@ -220,6 +230,18 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   knowing: a custom-provider tab loses claude.ai-hosted connectors (another auth source takes
   precedence over the claude.ai login), and an unknown model name assumes a 200k window unless
   it carries a `[1M]` suffix.
+- **Workspaces — named folders, picked in New Session.** `WorkspaceStore` (Core,
+  `<support>/workspaces.json`, 0600) holds `SavedWorkspace {id, name, folder, trusted}`: names
+  unique case-insensitively, the folder stored `~`-abbreviated and compared expanded, the order
+  the menu shows, and the last-used one (the New form starts there; with none saved it opens on
+  Other folder). Settings → Workspaces edits it (saves as typed); the New form's Workspace
+  menu (claude and bash tabs on this Mac — ACP agents keep their own folder field) picks from it
+  and can save a typed folder on Create. **Trust:** when a managed claude tab is commissioned in
+  a folder *equal* to a trusted workspace's, `SessionManager` marks it accepted via
+  `ClaudeProjectTrust.ensureAccepted` in **that tab's profile's** `.claude.json`
+  (`ClaudeProfiles.globalConfigURL`) before spawn — so no "Do you trust this folder?" under any
+  profile. Subfolders are not trusted by this. MCP: `workspace_list`, and `workspace_add` /
+  `_update` / `_remove` (explicit ask only); none are offered to ACP tabs.
 - **Hooks — Admiral does NOT govern.** Governance is `hookd` (a separate repo), a
   Python daemon registered globally in `~/.claude/settings.json`, so it covers every session
   rather than only the ones Admiral launched. Admiral injects a settings file carrying only the

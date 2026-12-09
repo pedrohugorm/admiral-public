@@ -2,18 +2,33 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AdmiralCore
 
-/// The shared New Claude Code / New Bash form: name the session and choose the working
-/// directory (type a path or browse). `model.newSessionMode` decides which kind is
-/// created. A "New Bash" just opens a plain `zsh` login shell in the folder. A claude session
-/// can instead run on a configured ACP agent (the agent picker): its folder is the agent's,
-/// and the CC Switch model does not apply — the agent brings its own.
+/// The shared New Claude Code / New Bash form: name the session and choose where it opens.
+/// `model.newSessionMode` decides which kind is created. A "New Bash" just opens a plain `zsh`
+/// login shell in the folder. A claude or bash tab on this Mac picks a saved **workspace**
+/// (Settings → Workspaces) from the Workspace menu, starting on the last one used, or an
+/// **Other folder** typed or chosen — which can be saved as a workspace on Create. With none
+/// saved it opens on Other folder. A claude session can instead run on a configured ACP agent
+/// (the agent picker): its folder is the agent's own field, and the CC Switch model does not
+/// apply — the agent brings its own.
 struct NewTerminalForm: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var agentName = ""
+    /// The Other folder path (and an ACP agent's folder).
     @State private var folder = "~/"
     @State private var picking = false
+    /// The chosen workspace; nil = Other folder.
+    @State private var workspaceID: UUID?
+    @State private var menuOpen: Bool
+    @State private var menuHighlight: WorkspaceMenuItem?
+    /// Other folder: add it to Settings → Workspaces when the tab is created.
+    @State private var saveAsWorkspace = true
+    /// Where the Workspace field ends (form coordinates); the form keeps the menu's height below it.
+    @State private var workspaceFieldBottom: CGFloat = 0
+    private static let space = "new-session-form"
+    /// What `init` was given: a folder to start on instead of the last-used workspace.
+    private let startFolder: String?
     /// Off = this tab talks to Anthropic exactly as before. On = it launches on `provider`,
     /// and on that alone: no other tab, running or future, is touched.
     @State private var useCustomModel = false
@@ -36,11 +51,15 @@ struct NewTerminalForm: View {
     @State private var importing = false
     @FocusState private var nameFocused: Bool
 
-    /// Opens on the default profile (nil) unless told otherwise — the probe draws a chosen one.
-    init(profile: String? = nil, folder: String = "~/") {
+    /// Opens on the default profile (nil) and the last-used workspace unless told otherwise —
+    /// the probe draws a chosen profile, a given folder (its workspace, if it is one, else Other
+    /// folder), and the menu open.
+    init(profile: String? = nil, folder: String? = nil, menuOpen: Bool = false) {
         _profileSlug = State(initialValue: profile)
         _profileChosen = State(initialValue: profile != nil)
-        _folder = State(initialValue: folder)
+        _folder = State(initialValue: folder.map(SavedWorkspace.abbreviated) ?? "~/")
+        _menuOpen = State(initialValue: menuOpen)
+        startFolder = folder
     }
 
     private var isBash: Bool { model.newSessionMode == .bash }
@@ -51,7 +70,26 @@ struct NewTerminalForm: View {
     private var canUseCustomModel: Bool { !isBash && agent == nil && !model.ccSwitchProviders.isEmpty }
     private var provider: CCSwitchProvider? { model.ccSwitchProvider(id: providerID) }
 
-    private var expandedFolder: String { (folder as NSString).expandingTildeInPath }
+    private var store: WorkspaceStore { model.workspaceStore }
+    /// A claude or bash tab on this Mac picks a workspace; an ACP agent keeps its folder field.
+    private var usesWorkspaces: Bool { agent == nil }
+    private var workspace: SavedWorkspace? { usesWorkspaces ? store.workspace(workspaceID) : nil }
+
+    private var expandedFolder: String { workspace?.expandedFolder ?? (folder as NSString).expandingTildeInPath }
+
+    /// Other folder's "Save as workspace" offer: the name it would get, and why it can't be
+    /// offered (the folder is saved already, or that name is taken).
+    private var saveName: String { SavedWorkspace.defaultName(for: folder) }
+    private var alreadySaved: SavedWorkspace? { folderValid ? store.workspace(forFolder: expandedFolder) : nil }
+    private var canSaveWorkspace: Bool {
+        workspace == nil && usesWorkspaces && folderValid && alreadySaved == nil && !isHomeFolder
+            && !saveName.isEmpty && store.nameProblem(saveName) == nil
+    }
+    /// Other folder still on the home folder: nothing chosen yet, so nothing is offered to save.
+    private var isHomeFolder: Bool {
+        SavedWorkspace.normalizedFolder(expandedFolder)
+            == SavedWorkspace.normalizedFolder(FileManager.default.homeDirectoryForCurrentUser.path)
+    }
     /// The folder is a path on this Mac: a claude/bash tab, or an ACP agent that runs here.
     private var folderIsOnMac: Bool { agent.map { $0.workspace == .thisMac } ?? true }
     /// The folder as an ACP tab gets it: `~` expanded only when the agent runs on this Mac.
@@ -88,16 +126,21 @@ struct NewTerminalForm: View {
                 TextField(isBash ? "e.g. shell" : "e.g. worker-1", text: $agentName)
                     .textFieldStyle(.plain).focused($nameFocused)
                     .onSubmit { if canCreate { create() } }
+                    .accessibilityIdentifier("new-session-name")
             }
-            labeled(folderIsOnMac ? "Folder" : "Folder, as the agent sees it", required: true) {
-                HStack(spacing: 8) {
-                    TextField(agent == nil ? "~/" : "/path/to/project", text: $folder).textFieldStyle(.plain)
-                    if folderIsOnMac { Button("Choose…") { picking = true } }
+            if usesWorkspaces {
+                workspaceSection
+            } else {
+                labeled(folderIsOnMac ? "Folder" : "Folder, as the agent sees it", required: true) {
+                    HStack(spacing: 8) {
+                        TextField("/path/to/project", text: $folder).textFieldStyle(.plain)
+                        if folderIsOnMac { Button("Choose…") { picking = true } }
+                    }
                 }
-            }
-            if !folder.isEmpty && !folderValid {
-                Text(agent == nil ? "Not a folder: \(expandedFolder)" : "Must be an absolute path")
-                    .font(.system(size: 11)).foregroundStyle(.red)
+                if !folder.isEmpty && !folderValid {
+                    Text("Must be an absolute path")
+                        .font(.system(size: 11)).foregroundStyle(.red)
+                }
             }
             if offersProfiles { profilePicker }
             if profileRefusal != nil, let profile = chosenProfile {
@@ -128,18 +171,57 @@ struct NewTerminalForm: View {
 
             if let agent, model.acpListsSessions(agent) != false { importSection(agent) }
 
+            Spacer(minLength: 0)
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                // Esc closes the workspace menu first, then the form.
+                Button("Cancel") { if menuOpen { menuOpen = false } else { dismiss() } }
+                    .keyboardShortcut(.cancelAction)
                 Button("Create") { create() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .disabled(!canCreate)
+                    .accessibilityIdentifier("new-session-create")
             }
         }
+        .coordinateSpace(name: Self.space)
+        // The sheet's window clips anything past its edge, so the form is always tall enough for
+        // the Workspace menu to open in full under its field — measured, so it never jumps on open.
+        .frame(minHeight: usesWorkspaces && workspaceFieldBottom > 0
+               ? workspaceFieldBottom + 4 + WorkspaceMenu.height(count: store.workspaces.count) : nil,
+               alignment: .top)
+        .onPreferenceChange(WorkspaceFieldBottom.self) { workspaceFieldBottom = $0 }
         .padding(20)
         .frame(width: 460)
         .background(Theme.contentBackground)
+        // ⌘O: Other folder…, from anywhere in the form, as the menu says.
+        .background {
+            if usesWorkspaces {
+                Button("") { pickMenuItem(.other) }
+                    .keyboardShortcut("o", modifiers: .command)
+                    .opacity(0).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .overlayPreferenceValue(WorkspaceFieldAnchor.self) { anchor in
+            GeometryReader { proxy in
+                if menuOpen, usesWorkspaces, let anchor {
+                    let field = proxy[anchor]
+                    ZStack(alignment: .topLeading) {
+                        // A click anywhere else closes the menu, as a system menu does.
+                        Color.clear.contentShape(Rectangle()).onTapGesture { menuOpen = false }
+                        WorkspaceMenu(workspaces: store.workspaces, current: workspaceID,
+                                      lastUsed: store.lastUsedID, highlight: $menuHighlight,
+                                      pick: pickMenuItem)
+                            .frame(width: field.width)
+                            .offset(x: field.minX, y: field.maxY + 4)
+                    }
+                }
+            }
+        }
+        .onChange(of: menuOpen) {
+            if menuOpen { menuHighlight = workspaceID.map(WorkspaceMenuItem.workspace) }
+        }
+        .onChange(of: workspaceID) { followFallback() }
         .onAppear {
             nameFocused = true
             // CC Switch is edited next door while Admiral runs, so the list is read when the
@@ -150,6 +232,7 @@ struct NewTerminalForm: View {
             agents = model.acpAgents
             profiles = model.claudeProfiles
             if let slug = profileSlug, !profiles.contains(where: { $0.slug == slug }) { profileSlug = nil }
+            startOnWorkspace()
             followFallback()
             if !isBash, let start = model.acpAgentStore.defaultAgent() {
                 agentID = start.id
@@ -162,7 +245,9 @@ struct NewTerminalForm: View {
         }
         .onChange(of: folder) { followFallback() }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-            if case let .success(urls) = result, let url = urls.first { folder = url.path }
+            if case let .success(urls) = result, let url = urls.first {
+                folder = folderIsOnMac ? SavedWorkspace.abbreviated(url.path) : url.path
+            }
         }
     }
 
@@ -223,6 +308,97 @@ struct NewTerminalForm: View {
                     .foregroundStyle(Theme.secondaryText)
                     .lineLimit(1)
             }
+        }
+    }
+
+    // MARK: - Workspace
+
+    /// The Workspace menu field and, on Other folder, the path, Choose… and the offer to save it.
+    private var workspaceSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text("Workspace").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.secondaryText)
+                Text("*").font(.system(size: 11)).foregroundStyle(.red)
+            }
+            WorkspaceField(workspace: workspace, open: menuOpen) { menuOpen.toggle() }
+                .anchorPreference(key: WorkspaceFieldAnchor.self, value: .bounds) { $0 }
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: WorkspaceFieldBottom.self, value: g.frame(in: .named(Self.space)).maxY)
+                })
+            if workspace == nil { otherFolder }
+        }
+    }
+
+    @ViewBuilder private var otherFolder: some View {
+        HStack(spacing: 8) {
+            TextField("~/path/to/project", text: $folder)
+                .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced))
+                .accessibilityIdentifier("new-session-folder")
+            Button("Choose\u{2026}") { picking = true }
+                .accessibilityIdentifier("new-session-choose-folder")
+        }
+        .padding(.leading, 9).padding(.trailing, 6).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.chipBackground))
+        if !folder.isEmpty && !folderValid {
+            Text("Not a folder: \(expandedFolder)")
+                .font(.system(size: 11)).foregroundStyle(.red)
+                .accessibilityIdentifier("new-session-folder-error")
+        } else if let alreadySaved {
+            Text("Saved as \u{201C}\(alreadySaved.name)\u{201D} \u{2014} it is in the Workspace menu.")
+                .font(.system(size: 10.5)).foregroundStyle(Theme.secondaryText)
+        } else if isHomeFolder {
+            // Nothing picked yet (the empty state starts here): say what to do, offer nothing to save.
+            Text(store.workspaces.isEmpty
+                 ? "Type or choose a folder. Save it as a workspace to pick it by name next time."
+                 : "Type or choose a folder, or pick a workspace from the menu above.")
+                .font(.system(size: 10.5)).foregroundStyle(Theme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("new-session-folder-hint")
+        } else if folderValid, !saveName.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle(isOn: Binding(get: { saveAsWorkspace && canSaveWorkspace },
+                                     set: { saveAsWorkspace = $0 })) {
+                    Text("Save as workspace \u{201C}\(saveName)\u{201D}").font(.system(size: 12)).lineLimit(1)
+                }
+                .toggleStyle(.checkbox)
+                .disabled(!canSaveWorkspace)
+                .accessibilityIdentifier("new-session-save-workspace")
+                Text(canSaveWorkspace
+                     ? "Adds it to Settings \u{2192} Workspaces when you press Create."
+                     : "A workspace named \u{201C}\(saveName)\u{201D} already exists. Add this folder in "
+                        + "Settings \u{2192} Workspaces under another name.")
+                    .font(.system(size: 10.5)).foregroundStyle(Theme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 20)
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    /// The last-used workspace, or — when `init` was given a folder — that folder's workspace,
+    /// else Other folder on it. None saved (or none that exists) = Other folder.
+    private func startOnWorkspace() {
+        if let startFolder {
+            let match = store.workspace(forFolder: (startFolder as NSString).expandingTildeInPath)
+            workspaceID = match?.exists == true ? match?.id : nil
+        } else {
+            workspaceID = store.startingWorkspace?.id
+        }
+    }
+
+    private func pickMenuItem(_ item: WorkspaceMenuItem) {
+        menuOpen = false
+        switch item {
+        case let .workspace(id):
+            guard store.workspace(id)?.exists == true else { return }
+            workspaceID = id
+        case .other:
+            // Other folder starts on the workspace's folder, so a sibling is a short edit away.
+            if let workspace { folder = workspace.folder + "/" }
+            workspaceID = nil
+        case .manage:
+            dismiss()
+            model.openSettings(.workspaces)
         }
     }
 
@@ -344,6 +520,13 @@ struct NewTerminalForm: View {
             model.newACPSession(agent: agent, name: agentName, cwd: agentFolder, scratch: scratch)
             dismiss()
             return
+        }
+        // A workspace saved here is saved before the tab opens, so its trust holds for this tab.
+        if let workspace {
+            store.markUsed(workspace.id)
+        } else if canSaveWorkspace, saveAsWorkspace,
+                  case let .success(saved) = store.add(folder: expandedFolder, name: saveName) {
+            store.markUsed(saved.id)
         }
         model.newSession(
             name: agentName, cwd: expandedFolder,
