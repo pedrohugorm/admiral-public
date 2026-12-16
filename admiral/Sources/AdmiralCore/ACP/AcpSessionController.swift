@@ -8,7 +8,14 @@ public protocol AcpTurnHooks: Sendable {
     /// Called on `end_turn` with the turn's accumulated reply; non-nil is sent as the next prompt.
     func afterTurn(lastAssistantMessage: String) async -> String?
     func onToolCall(_ update: AcpUpdate) async
+    /// A tool call on a subagent's own session (AIR `nativeSubagentSessions`): the PostToolUse
+    /// arm only, as `onToolCall` is for the tab's calls. `session`: the subagent's session id.
+    func onChildToolCall(_ session: String, _ update: AcpUpdate) async
     func onCompaction() async
+}
+
+public extension AcpTurnHooks {
+    func onChildToolCall(_ session: String, _ update: AcpUpdate) async {}
 }
 
 /// Drives one ACP tab: the handshake, the turn, the client-side queue / steering, and the
@@ -56,7 +63,13 @@ public final class AcpSessionController: SessionDriver {
         var requestResolved: () -> Void
         /// `queued` changed.
         var queueChanged: ([String]) -> Void
-        var update: (AcpUpdate) -> Void
+        /// An agent update; `replayed` for one a `session/load` replays (history, not news).
+        var update: (_ event: AcpUpdate, _ replayed: Bool) -> Void
+        /// Live updates on another session id: a subagent's own session (AIR
+        /// `nativeSubagentSessions`), whose calls are that subagent's activity. They never reach
+        /// the tab's mirror, timeline or config options; of the hooks, only their tool calls go
+        /// to `onChildToolCall` (PostToolUse). A replay's are dropped.
+        var onChildUpdate: (_ sessionID: String, _ updates: [AcpUpdate]) -> Void
         /// The agent's config options changed: fired right after `sessionStarted`, after every
         /// `setConfigOption`, and on `config_option_update` / `current_mode_update`.
         var configOptionsChanged: ([AcpConfigOption]) -> Void
@@ -74,7 +87,8 @@ public final class AcpSessionController: SessionDriver {
             question: @escaping ([AskQuestion]) -> Void = { _ in },
             requestResolved: @escaping () -> Void = {},
             queueChanged: @escaping ([String]) -> Void = { _ in },
-            update: @escaping (AcpUpdate) -> Void = { _ in },
+            update: @escaping (AcpUpdate, Bool) -> Void = { _, _ in },
+            onChildUpdate: @escaping (String, [AcpUpdate]) -> Void = { _, _ in },
             configOptionsChanged: @escaping ([AcpConfigOption]) -> Void = { _ in },
             log: @escaping (String) -> Void = { _ in }
         ) {
@@ -89,6 +103,7 @@ public final class AcpSessionController: SessionDriver {
             self.requestResolved = requestResolved
             self.queueChanged = queueChanged
             self.update = update
+            self.onChildUpdate = onChildUpdate
             self.configOptionsChanged = configOptionsChanged
             self.log = log
         }
@@ -421,13 +436,27 @@ public final class AcpSessionController: SessionDriver {
         Task { try? await connection.notify("session/cancel", params: AcpClient.sessionParams(sessionID: sid)) }
     }
 
-    /// The chat card's answers become the oldest open elicitation's `accept` content.
+    /// The chat card's answers become the oldest open elicitation's `accept` content; with none open
+    /// (the bridge's question mirror) they are sent as the next prompt.
     public func answer(questions: [AskQuestion], answers: [String]) -> Bool {
-        guard !heldElicitations.isEmpty else { return false }
+        // The bridge's AskUserQuestion mirror holds no elicitation: its answers are the next prompt.
+        guard !heldElicitations.isEmpty else {
+            return accept(AskAnswer.text(questions: questions, answers: answers))
+        }
         let held = heldElicitations.removeFirst()
         held.reply.resume(returning: .object([
             "action": .string("accept"), "content": held.form.content(answers: answers),
         ]))
+        resolved()
+        return true
+    }
+
+    /// The question overlay's Cancel: the oldest open elicitation is answered `cancel` (the user
+    /// dismissed it), then the next request, if any, is surfaced. False when none is open.
+    public func cancelQuestion() -> Bool {
+        guard !heldElicitations.isEmpty else { return false }
+        let held = heldElicitations.removeFirst()
+        held.reply.resume(returning: Self.cancelledReply("elicitation/create"))
         resolved()
         return true
     }
@@ -538,8 +567,22 @@ public final class AcpSessionController: SessionDriver {
     }
 
     private func notification(_ method: String, _ params: JSONValue) {
-        guard method == "session/update", let decoded = AcpUpdate.decode(params),
-              decoded.sessionID == acpSessionID else { return }
+        guard method == "session/update", let decoded = AcpUpdate.decode(params), let own = acpSessionID else { return }
+        guard decoded.sessionID == own else {
+            guard !replaying else { return }
+            events.onChildUpdate(decoded.sessionID, decoded.updates)
+            // A subagent's edits and git writes are the tab's touched repos, as before AIR
+            // moved its calls to its own session — that arm only, never a turn hook.
+            guard let hooks else { return }
+            let session = decoded.sessionID
+            for update in decoded.updates {
+                switch update {
+                case .toolCall, .toolCallUpdate: Task { await hooks.onChildToolCall(session, update) }
+                default: break
+                }
+            }
+            return
+        }
         // One notification can carry several updates (a tool call's terminal output rides on its `_meta`).
         for update in decoded.updates { apply(update) }
     }
@@ -549,7 +592,7 @@ public final class AcpSessionController: SessionDriver {
         // same file) unless it was lost, and its tool calls / compactions are not new events.
         if replaying {
             if replayIntoMirror { mirror.apply(update) }
-            events.update(update)
+            events.update(update, true)
             return
         }
         mirror.apply(update)
@@ -565,7 +608,7 @@ public final class AcpSessionController: SessionDriver {
             events.configOptionsChanged(configOptions)
         default: break
         }
-        events.update(update)
+        events.update(update, false)
         guard let hooks else { return }
         switch update {
         case .toolCall, .toolCallUpdate: Task { await hooks.onToolCall(update) }
@@ -753,8 +796,10 @@ public final class AcpSessionController: SessionDriver {
 /// mapped back into the form's `content`.
 ///
 /// Fields: the schema's `required` keys in their listed order, then the rest by name (a JSON
-/// object has no order). Each field is one question: header = `title` ?? key, question =
-/// `description` ?? `title` ?? the form's `message`.
+/// object has no order). Each field is one question: header = `title` ?? key. The form's
+/// `message` (trimmed; blank = none) is the first field's question, asked once; every other
+/// question is its field's `description` ?? `title` ?? key. A field's `description`, when it is not
+/// already the question, is the question's `detail` (secondary text under it).
 /// - `oneOf`/`anyOf` `{const,title}` → options labelled by title, answered with the const.
 /// - `enum` (+ optional `enumNames`) → options, answered with the enum value.
 /// - `array` → multi-select over `items`' choices; the card joins picks with ", ", split back.
@@ -785,7 +830,8 @@ struct AcpElicitationForm {
         guard case let .object(props)? = params["requestedSchema"]?["properties"], !props.isEmpty else { return nil }
         let required = (params["requestedSchema"]?["required"]?.arrayValue ?? []).compactMap(\.stringValue)
         let keys = required.filter { props[$0] != nil } + props.keys.filter { !required.contains($0) }.sorted()
-        let message = params["message"]?.stringValue ?? ""
+        // Whitespace alone asks nothing.
+        let message = (params["message"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var fields: [Field] = []
         var questions: [AskQuestion] = []
         let companions = Set(keys.filter { key in
@@ -799,11 +845,18 @@ struct AcpElicitationForm {
             if companions.contains(key + "_custom") { field.other = key + "_custom" }
             fields.append(field)
             let title = schema["title"]?.stringValue
+            let description = schema["description"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+            // The elicitation's message is what the agent asked: the question, shown once — on the
+            // first field. A field's description is secondary text under it, never instead of it.
+            // Later fields (and every field when there is no message) ask with their own
+            // description, title or key.
+            let question = questions.isEmpty && !message.isEmpty ? message : (description ?? title ?? key)
             questions.append(AskQuestion(
-                question: schema["description"]?.stringValue ?? title ?? message,
+                question: question,
                 header: title ?? key,
                 multiSelect: field.kind == .multi,
-                options: field.choices.map { AskOption(label: $0.label) }))
+                options: field.choices.map { AskOption(label: $0.label) },
+                detail: description == question ? nil : description))
         }
         self.fields = fields
         self.questions = questions

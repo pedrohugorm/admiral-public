@@ -7,6 +7,7 @@ import AdmiralCore
 /// lives there, not here. Closed by Close in its `SheetFooter` (or Esc): nothing is
 /// lost on the way out, since a schedule saves with Save and Enabled applies at once.
 struct SchedulesWindow: View {
+    @Environment(\.accentStyle) private var accentStyle
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var overviews: [SchedulerService.Overview] = []
@@ -113,7 +114,7 @@ struct SchedulesWindow: View {
                     Spacer(minLength: 0)
                     if overview.lastRun != nil {
                         Circle()
-                            .fill(ScheduleStyle.color(overview))
+                            .fill(ScheduleStyle.color(overview, accent: accentStyle.color))
                             .frame(width: 7, height: 7)
                             .opacity(schedule.enabled ? 1 : 0.45)
                             .help(ScheduleStyle.lastRunHelp(overview))
@@ -130,16 +131,22 @@ struct SchedulesWindow: View {
             .fill(selected ? Theme.rowSelection : Color.clear))
     }
 
-    /// What the cron means and how long until it fires; a paused schedule says so instead.
+    /// What the cron means and how long until it fires; a paused schedule says so instead. The agent
+    /// a run opens on has its own line, so a long name is not cut by the cron text.
     private func subtitle(_ overview: SchedulerService.Overview) -> some View {
-        HStack(spacing: 0) {
-            if overview.schedule.enabled {
-                Text(overview.summary).lineLimit(1).truncationMode(.tail)
-                if let next = overview.next {
-                    Text(" · in " + SchedulerService.countdown(to: next, from: Date())).fixedSize()
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 0) {
+                if overview.schedule.enabled {
+                    Text(overview.summary).lineLimit(1).truncationMode(.tail)
+                    if let next = overview.next {
+                        Text(" · in " + SchedulerService.countdown(to: next, from: Date())).fixedSize()
+                    }
+                } else {
+                    Text("Paused")
                 }
-            } else {
-                Text("Paused")
+            }
+            if let agent = overview.agentName {
+                Text("on \(agent)").lineLimit(1).truncationMode(.middle)
             }
         }
         .font(.system(size: 11))
@@ -204,7 +211,7 @@ struct SchedulesWindow: View {
             Text("A schedule sends a prompt to a new tab, in a folder, on a cron.")
                 .font(.system(size: 12)).foregroundStyle(Theme.secondaryText)
             Button("New Schedule", action: startCreating)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.accentProminent)
                 .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -253,6 +260,9 @@ struct ScheduleEditor: View {
     @State private var profileSlug = ""
     @State private var claudeModel: String = ScheduleModel.default.rawValue
     @State private var effort = ""
+    /// The agent every run opens on; nil = Claude Code.
+    @State private var agentID: UUID?
+    private var agent: AcpAgentConfig? { agentID.flatMap { id in model.acpAgents.first { $0.id == id } } }
     @State private var outputSchema = ""
     /// A new schedule's Enabled; a saved one's lives in the schedule itself.
     @State private var enabled = true
@@ -307,8 +317,9 @@ struct ScheduleEditor: View {
 
     private var headerSubtitle: String {
         let tab = StationName.sanitize(name.isEmpty ? (schedule?.name ?? "") : name)
-        let opens = tab.isEmpty ? "Each run opens a new tab named after the schedule"
-                                : "Each run opens a new tab @\(tab)"
+        let on = agent.map { " on \($0.name)" } ?? ""
+        let opens = tab.isEmpty ? "Each run opens a new tab named after the schedule\(on)"
+                                : "Each run opens a new tab @\(tab)\(on)"
         guard let schedule else { return opens }
         if !schedule.enabled { return opens + " · paused" }
         return nextRun.map { opens + " · next run \(Self.format($0))" } ?? opens
@@ -324,13 +335,37 @@ struct ScheduleEditor: View {
                     .textFieldStyle(.roundedBorder)
                     .accessibilityIdentifier("schedule-name")
             }
+            if !model.acpAgents.isEmpty || schedule?.agentID != nil {
+                GridRow {
+                    label("Agent")
+                    Picker("", selection: $agentID) {
+                        Text("Claude Code").tag(UUID?.none)
+                        ForEach(model.acpAgents) { Text($0.name).tag(Optional($0.id)) }
+                        if let stored = schedule?.agentID, !model.acpAgents.contains(where: { $0.id == stored }) {
+                            Text("Deleted agent").tag(Optional(stored))
+                        }
+                    }
+                    .labelsHidden().fixedSize()
+                    .accessibilityIdentifier("schedule-agent")
+                    .help("Claude Code opens each run as a terminal tab. An agent (Settings → Agents) opens it "
+                          + "as a chat tab on that agent, with its starting options.")
+                }
+            }
             GridRow {
                 label("Folder")
-                HStack(spacing: 8) {
-                    TextField("~/code/project", text: $cwd)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityIdentifier("schedule-folder")
-                    Button("Choose…", action: chooseFolder)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        TextField(agent?.cwd ?? "~/code/project", text: $cwd)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("schedule-folder")
+                        if agent.map({ $0.workspace == .thisMac }) ?? true {
+                            Button("Choose…", action: chooseFolder)
+                        }
+                    }
+                    if let agent, agent.workspace != .thisMac {
+                        Text("As the agent sees it. Empty uses its own folder.")
+                            .font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
+                    }
                 }
             }
             GridRow {
@@ -358,9 +393,17 @@ struct ScheduleEditor: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Open each run as a scratch tab", isOn: $scratch)
                         .toggleStyle(.checkbox).font(.system(size: 12))
-                    if !model.ccSwitchProviders.isEmpty || schedule?.provider != nil { customModelRow }
+                    if agent == nil, !model.ccSwitchProviders.isEmpty || schedule?.provider != nil { customModelRow }
                 }
             }
+            if let agent {
+                GridRow {
+                    label("Model")
+                    Label("\(agent.name)'s starting options (Settings → Agents)", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
+                        .accessibilityIdentifier("schedule-agent-options")
+                }
+            } else {
             GridRow {
                 label("Profile")
                 HStack(spacing: 8) {
@@ -405,6 +448,7 @@ struct ScheduleEditor: View {
                 .help("The claude model every run launches with, by its CLI alias (opus by "
                       + "default), and its effort level (claude's own when nothing is picked)")
             }
+            }
             GridRow(alignment: .top) {
                 label("Schema").padding(.top, 7)
                 VStack(alignment: .leading, spacing: 5) {
@@ -415,6 +459,7 @@ struct ScheduleEditor: View {
                 }
             }
         }
+        .onChange(of: agentID) { _, new in if new != schedule?.agentID { cwd = "" } }
     }
 
     private func label(_ text: String) -> some View {
@@ -499,7 +544,7 @@ struct ScheduleEditor: View {
     private var actions: some View {
         HStack(spacing: 8) {
             Button(schedule == nil ? "Create Schedule" : "Save Changes", action: save)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.accentProminent)
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("schedule-save")
             if schedule != nil {
@@ -526,7 +571,10 @@ struct ScheduleEditor: View {
         }
         name = schedule.name
         cron = schedule.cron
-        cwd = (schedule.cwd as NSString).abbreviatingWithTildeInPath
+        agentID = schedule.agentID
+        // A path on another machine is shown as stored; only a Mac path is abbreviated.
+        cwd = agent.map { $0.workspace == .thisMac } ?? true
+            ? (schedule.cwd as NSString).abbreviatingWithTildeInPath : schedule.cwd
         prompt = schedule.prompt
         scratch = schedule.scratch
         claudeModel = schedule.model ?? ScheduleModel.default.rawValue
@@ -543,13 +591,15 @@ struct ScheduleEditor: View {
     }
 
     private func save() {
+        let onAgent = agentID != nil
         let renamed = schedule.map { StationName.sanitize(name) != $0.name } ?? false
         var spec = ScheduleSpec(
             name: schedule?.name ?? name, newName: renamed ? name : nil, cron: cron, cwd: cwd, prompt: prompt,
-            scratch: scratch, outputSchema: outputSchema, provider: useCustomModel ? (providerID ?? "") : "",
-            model: claudeModel, effort: effort,
-            enabled: schedule == nil ? enabled : nil)
-        spec.profile = profileSlug
+            scratch: scratch, outputSchema: outputSchema,
+            provider: !onAgent && useCustomModel ? (providerID ?? "") : "",
+            model: onAgent ? "" : claudeModel, effort: onAgent ? "" : effort,
+            agent: agentID?.uuidString ?? "", enabled: schedule == nil ? enabled : nil)
+        spec.profile = onAgent ? "" : profileSlug
         switch model.scheduler.set(spec) {
         case let .failure(refused):
             problems = refused.problems
@@ -619,6 +669,7 @@ struct ScheduleEditor: View {
 /// A schedule's runs, newest first. A run that got a session opens it — its tab, or the
 /// conversation resumed in a new one.
 struct ScheduleRunsView: View {
+    @Environment(\.accentStyle) private var accentStyle
     @EnvironmentObject private var model: AppModel
     let schedule: Schedule
 
@@ -647,7 +698,7 @@ struct ScheduleRunsView: View {
     private func row(_ run: ScheduleRun) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
-                Circle().fill(ScheduleStyle.color(run.status)).frame(width: 7, height: 7)
+                Circle().fill(ScheduleStyle.color(run.status, accent: accentStyle.color)).frame(width: 7, height: 7)
                 Text(ScheduleStyle.label(run.status))
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.primaryText)
             }
@@ -675,11 +726,11 @@ struct ScheduleRunsView: View {
 }
 
 enum ScheduleStyle {
-    static func color(_ status: ScheduleRun.Status?) -> Color {
+    static func color(_ status: ScheduleRun.Status?, accent: Color) -> Color {
         switch status {
         case .succeeded: return Theme.checkGreen
         case .failed, .timedOut: return .red
-        case .running: return Theme.accent
+        case .running: return accent
         case .skipped, .missed: return .orange
         case nil: return Theme.secondaryText.opacity(0.4)
         }
@@ -687,8 +738,8 @@ enum ScheduleStyle {
 
     /// A list row's dot: red while the latest fire went wrong, as the sidebar's dot, else how
     /// the last run ended.
-    static func color(_ overview: SchedulerService.Overview) -> Color {
-        overview.needsAttention ? color(.failed) : color(overview.lastRun?.status)
+    static func color(_ overview: SchedulerService.Overview, accent: Color) -> Color {
+        overview.needsAttention ? color(.failed, accent: accent) : color(overview.lastRun?.status, accent: accent)
     }
 
     static func lastRunHelp(_ overview: SchedulerService.Overview) -> String {

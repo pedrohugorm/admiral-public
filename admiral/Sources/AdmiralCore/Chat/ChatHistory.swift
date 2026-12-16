@@ -20,7 +20,12 @@ public enum ChatHistory {
     public static let pageSize = 30
     /// The transcript field that marks a user line as the clear marker, and what Chat shows for it.
     public static let clearedField = "admiralCleared"
+    /// The field marking a transcript line as an ACP agent's informational notice (the mirror
+    /// writes it as an `attachment`, which no other reader takes for a message).
+    public static let noticeField = "admiralNotice"
     public static let clearedNotice = "Conversation cleared"
+    /// What Chat shows for the user's own Clear Chat (a ledger `.cleared`).
+    public static let chatClearedNotice = "Chat cleared"
     /// How much of the transcript the live window parses each refresh.
     public static let liveTailLines = 800
 
@@ -30,12 +35,82 @@ public enum ChatHistory {
         public var hasMore: Bool
     }
 
-    /// The newest `limit` items — the live window the app refreshes every second.
+    /// The live window the app refreshes every second. Reads only the transcript's tail;
+    /// `lineCount` (the caller's cache for this transcript) spares counting the head's lines to
+    /// number it.
+    ///
+    /// Without an `anchor`: the newest `limit` items. With one (the newest loaded history item's
+    /// `ts`): every item from that time on, however many, so the window can never slide away from
+    /// the history above it. An item AT the anchor's time is kept (the history may hold it too:
+    /// `merged` shows it once), so an equal timestamp across the boundary loses nothing. A tail
+    /// that doesn't reach back past the anchor is re-read whole — correct, at a full read's cost.
     public static func live(base: URL, session: String, transcriptPath: String?,
-                            limit: Int = pageSize, tools: Bool = false) -> ChatTranscript {
-        let transcript = transcriptPath.map { transcriptEvents(path: $0, tail: liveTailLines, tools: tools) } ?? []
-        let events = timeline(sinceClear: transcript, ledger: ChatLedger.read(base: base, session: session))
-        return ChatTranscript(items: Array(ChatFolder.fold(events).items.suffix(limit)))
+                            limit: Int = pageSize, tools: Bool = false,
+                            lineCount: LineCount? = nil, after anchor: String? = nil) -> ChatTranscript {
+        let cut = anchor.flatMap(date)
+        var transcript = transcriptPath.map {
+            transcriptRead(path: $0, tail: liveTailLines, tools: tools, lineCount: lineCount)
+        } ?? EventsRead(events: [], whole: true)
+        // Only the ledger's tail, even for the clear cut: a Clear Chat (`.cleared`) that has fallen
+        // out of it is followed by more ledger lines than the tail holds (400), and each ledger line
+        // (a typed prompt, a Stop reply, a question, a permission prompt) comes with transcript lines
+        // of its own, so the transcript's tail has moved past the clear as well: nothing older than
+        // the clear is in this read to be hidden.
+        var ledger = ChatLedger.readTail(base: base, session: session)
+        if let cut {
+            if let path = transcriptPath, !transcript.reaches(before: cut) {
+                transcript = EventsRead(events: transcriptEvents(path: path, tail: nil, tools: tools), whole: true)
+            }
+            if !ledger.reaches(before: cut) {
+                ledger = EventsRead(events: ChatLedger.read(base: base, session: session, tail: nil), whole: true)
+            }
+        }
+        let items = ChatFolder.fold(timeline(sinceClear: transcript.events, ledger: ledger.events)).items
+        guard let cut else { return ChatTranscript(items: Array(items.suffix(limit))) }
+        return ChatTranscript(items: items.filter { (date($0.ts) ?? .distantPast) >= cut })
+    }
+
+    /// A read of a file's events (its tail, or all of it), and whether it started at the first line.
+    struct EventsRead {
+        var events: [ChatEvent]
+        /// The read covered the whole file: reading it again whole would find nothing more.
+        var whole: Bool
+
+        /// Nothing after `cut` lies before what was read: it covered the whole file, or it holds an
+        /// event older than `cut`.
+        func reaches(before cut: Date) -> Bool {
+            whole || events.first.map { (ChatHistory.date($0.ts) ?? .distantPast) < cut } ?? false
+        }
+    }
+
+    /// The Chat view should drop its paged-in history, and with it the live window's anchor, so
+    /// the live read goes back to the cheap newest page: there is history, no page is loading or
+    /// being laid out, the reader is at the bottom, and the live window alone fills a page (so
+    /// nothing above it would be missed, and the short-window top-up won't load it right back).
+    public static func shouldDropHistory(historyCount: Int, liveCount: Int, atBottom: Bool,
+                                         paging: Bool) -> Bool {
+        historyCount > 0 && !paging && atBottom && liveCount >= pageSize
+    }
+
+    /// Where paging found nothing older. That end belongs to the item it paged before (the
+    /// history's first item, or the live window's while no history is loaded): a short live window
+    /// slides once the agent writes more than a page, and what slides off its top is older than the
+    /// new first item, so it can be paged back in.
+    public struct PagingEnd: Equatable, Sendable {
+        /// Outer nil: no end found. `.some(nil)`: found before nothing (no item yet).
+        private var before: Int??
+        public init() {}
+        public mutating func reached(before cursor: Int?) { before = .some(cursor) }
+        public mutating func reset() { before = nil }
+        /// Nothing older than `cursor` (the item the next page would be read before).
+        public func isReached(cursor: Int?) -> Bool { before == .some(cursor) }
+    }
+
+    /// History, then the live window, with an item both hold shown once (the live copy: it is
+    /// the newer read).
+    public static func merged(history: [ChatItem], live: [ChatItem]) -> [ChatItem] {
+        let shown = Set(live.map(\.id))
+        return history.filter { !shown.contains($0.id) } + live
     }
 
     /// The `limit` items immediately older than `cursor` (all the newest when nil).
@@ -53,13 +128,23 @@ public enum ChatHistory {
         return Page(items: Array(older.suffix(limit)), hasMore: older.count > limit)
     }
 
-    /// `timeline` of what follows the transcript's last clear marker (itself kept, as the notice):
-    /// older transcript events and ledger events from before it are dropped.
+    /// `timeline` of what follows the last clear: the transcript's marker (an ACP `/clear`; kept, as
+    /// the notice) or the user's Clear Chat in the ledger (a notice stands in for it), whichever is
+    /// later. Older transcript events and ledger events are dropped.
     static func timeline(sinceClear transcript: [ChatEvent], ledger: [ChatEvent]) -> [ChatEvent] {
-        guard let i = transcript.lastIndex(where: { $0.kind == .notice && $0.cleared }),
-              let cut = date(transcript[i].ts) else { return timeline(transcript: transcript, ledger: ledger) }
-        return timeline(transcript: Array(transcript[i...]),
-                        ledger: ledger.filter { (date($0.ts) ?? .distantPast) >= cut })
+        let marker = transcript.lastIndex(where: { $0.kind == .notice && $0.cleared })
+        let markerAt = marker.flatMap { date(transcript[$0].ts) }
+        let userClear = ledger.last(where: { $0.kind == .cleared })
+        let userAt = userClear.flatMap { date($0.ts) }
+        if let userClear, let userAt, markerAt.map({ userAt > $0 }) ?? true {
+            var notice = ChatEvent(ts: userClear.ts, kind: .notice, text: chatClearedNotice, id: userClear.id)
+            notice.cleared = true
+            func later(_ event: ChatEvent) -> Bool { (date(event.ts) ?? .distantPast) > userAt }
+            return timeline(transcript: [notice] + transcript.filter(later), ledger: ledger.filter(later))
+        }
+        guard let marker, let markerAt else { return timeline(transcript: transcript, ledger: ledger) }
+        return timeline(transcript: Array(transcript[marker...]),
+                        ledger: ledger.filter { (date($0.ts) ?? .distantPast) >= markerAt })
     }
 
     /// Merge the two sources into one time-ordered stream (see the type's comment for who
@@ -76,23 +161,41 @@ public enum ChatHistory {
                 events[i].source = tagged.source
             }
         }
-        events += ledger.filter { [.ask, .needs, .resolved].contains($0.kind) }
-        return events.enumerated()
-            .sorted { lhs, rhs in
-                let l = date(lhs.element.ts) ?? .distantPast, r = date(rhs.element.ts) ?? .distantPast
-                return l == r ? lhs.offset < rhs.offset : l < r
-            }
-            .map(\.element)
+        events += ledger.filter { [.ask, .needs, .resolved, .answered].contains($0.kind) }
+        // Each date parsed once, not per comparison (that was most of a live refresh's cost).
+        // A missing or unparseable time sorts first; ties keep their order.
+        let dated: [(offset: Int, at: Date, event: ChatEvent)] = events.enumerated().map { offset, event in
+            (offset, date(event.ts) ?? .distantPast, event)
+        }
+        return dated
+            .sorted { lhs, rhs in lhs.at == rhs.at ? lhs.offset < rhs.offset : lhs.at < rhs.at }
+            .map(\.event)
     }
 
     // MARK: - Reading a transcript
 
-    /// A transcript file (its last `tail` lines, or all of it) as chat events.
-    public static func transcriptEvents(path: String, tail: Int?, tools: Bool = false) -> [ChatEvent] {
-        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+    /// A transcript file (its last `tail` lines, or all of it) as chat events. A tail is read
+    /// from the end (`tailLines`), never the whole file; `lineCount` is passed through to it.
+    public static func transcriptEvents(path: String, tail: Int?, tools: Bool = false,
+                                        lineCount: LineCount? = nil) -> [ChatEvent] {
+        transcriptRead(path: path, tail: tail, tools: tools, lineCount: lineCount).events
+    }
+
+    /// `transcriptEvents`, saying whether the read started at line 1 (a missing file counts as whole).
+    static func transcriptRead(path: String, tail: Int?, tools: Bool = false,
+                               lineCount: LineCount? = nil) -> EventsRead {
+        if let tail {
+            guard let read = tailLines(path: path, count: tail, lineCount: lineCount) else {
+                return EventsRead(events: [], whole: true)
+            }
+            return EventsRead(events: transcriptEvents(lines: read.lines, firstLine: read.firstLine, tools: tools),
+                              whole: read.firstLine == 1)
+        }
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return EventsRead(events: [], whole: true)
+        }
         let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
-        let start = tail.map { max(0, lines.count - $0) } ?? 0
-        return transcriptEvents(lines: lines[start...], firstLine: start + 1, tools: tools)
+        return EventsRead(events: transcriptEvents(lines: lines, firstLine: 1, tools: tools), whole: true)
     }
 
     /// Transcript lines as chat events, each `id`'d by its (negated) line number so it keeps
@@ -104,20 +207,26 @@ public enum ChatHistory {
         /// Each open tool call's event, by its tool_use id, for its result to complete.
         var openTools: [String: Int] = [:]
         for (offset, line) in lines.enumerated() {
-            guard line.contains(#""type":"user""#) || line.contains(#""type":"assistant""#),
+            guard line.contains(#""type":"user""#) || line.contains(#""type":"assistant""#)
+                    || line.contains("\"\(noticeField)\""),
                   let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
                   obj["isSidechain"] as? Bool != true,
-                  let ts = obj["timestamp"] as? String,
-                  let message = obj["message"] as? [String: Any] else { continue }
+                  let ts = obj["timestamp"] as? String else { continue }
             let id = -(firstLine + offset)
+            if let notice = agentNotice(obj, ts: ts, id: id) {
+                events.append(notice)
+                continue
+            }
+            guard let message = obj["message"] as? [String: Any] else { continue }
             if let event = event(from: obj, message: message, ts: ts, id: id) { events.append(event) }
             guard tools, let blocks = message["content"] as? [[String: Any]] else { continue }
             for block in blocks {
                 switch block["type"] as? String {
                 case "tool_use":
-                    // The tool_use LINE's id: unique only because the ACP mirror writes one
-                    // tool_use per line and no text with it. A claude transcript can do both, so
-                    // a caller passing `tools: true` for one would need ids of its own.
+                    // The tool_use LINE's id: unique only because the ACP mirror writes one tool_use per
+                    // line and no text with it. A claude transcript can do both, so a caller passing
+                    // `tools: true` for one would need ids of its own. Activity keys calls by
+                    // `ChatTool.id` instead, so it reads a claude transcript with `tools: true` safely.
                     guard let tool = openedTool(block) else { continue }
                     openTools[tool.id] = events.count
                     events.append(ChatEvent(ts: ts, kind: .tool, id: id, tool: tool))
@@ -126,6 +235,7 @@ public enum ChatHistory {
                           let index = openTools.removeValue(forKey: callID) else { continue }
                     events[index].tool?.status = block["is_error"] as? Bool == true ? .failed : .completed
                     events[index].tool?.detail = toolDetail(result: block, toolUseResult: obj["toolUseResult"])
+                    events[index].tool?.endedTS = ts
                 default:
                     continue
                 }
@@ -203,7 +313,7 @@ public enum ChatHistory {
         if obj["isMeta"] as? Bool == true {
             // Meta lines are the harness talking to the model. Hook feedback is the one worth
             // seeing: it is why a turn went on after the agent tried to stop.
-            return hookFeedback(text).map(notice)
+            return hookFeedback(text).map { ChatEvent(ts: ts, kind: .hook, text: $0, id: id) }
         }
         if text.hasPrefix("<command-name>") { return slashCommand(text).map(notice) }
         if text.hasPrefix("<local-command-stdout>") || text.hasPrefix("<local-command-stderr>") {
@@ -247,6 +357,17 @@ public enum ChatHistory {
         guard let name = TaskNotification.tag("command-name", in: text) else { return nil }
         let args = TaskNotification.tag("command-args", in: text) ?? ""
         return args.isEmpty ? name : "\(name) \(args)"
+    }
+
+    /// An ACP agent's informational notice as the mirror writes it (`noticeField`): level
+    /// `notice` is a hook speaking (`.hook`), any other level the harness (`.notice`). Nil for
+    /// every other line.
+    static func agentNotice(_ obj: [String: Any], ts: String, id: Int) -> ChatEvent? {
+        guard obj[noticeField] as? Bool == true, let attachment = obj["attachment"] as? [String: Any],
+              let text = (attachment["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        let isHook = (attachment["level"] as? String ?? "notice") == "notice"
+        return ChatEvent(ts: ts, kind: isHook ? .hook : .notice, text: text, id: id)
     }
 
     /// The text inside a harness tag like `<local-command-stdout>`, nil when empty.

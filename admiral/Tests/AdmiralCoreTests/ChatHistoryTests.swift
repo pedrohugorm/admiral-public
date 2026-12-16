@@ -38,6 +38,7 @@ final class ChatHistoryTests: XCTestCase {
             case let .prompt(_, text, _, _): return "you: \(text)"
             case let .reply(_, text, _): return "agent: \(text)"
             case let .notice(_, text, _): return "notice: \(text)"
+            case let .hook(_, text, _): return "hook: \(text)"
             case .ask: return "ask"
             case .needs: return "needs"
             case let .tool(_, tool, _): return "tool: \(tool.name) \(tool.status.rawValue)"
@@ -160,13 +161,25 @@ final class ChatHistoryTests: XCTestCase {
             user("brief for the subagent", 7, extra: ["isSidechain": true]),
         ])
         XCTAssertEqual(live, [
-            "notice: Stop hook: There are uncommitted changes.",
+            "hook: Stop hook: There are uncommitted changes.",
             "notice: /model opus",
             "notice: Set model to Opus",
             "notice: API Error: 500 Request timeout.",
             "notice: Interrupted",
             "notice: Conversation compacted",
         ])
+    }
+
+    /// claude's own record of a hook's systemMessage (an `attachment` line) never was in the Chat,
+    /// and stays out: reading it would put the goals reminder in every PTY conversation.
+    func testClaudesOwnHookAttachmentsStayOutOfTheTimeline() {
+        write([
+            user("go", 0),
+            ["type": "attachment", "timestamp": ts(1),
+             "attachment": ["type": "hook_system_message", "content": "Set goals for this session",
+                            "hookEvent": "UserPromptSubmit"]],
+        ])
+        XCTAssertEqual(live, ["you: go"])
     }
 
     /// The ledger still supplies what only it knows: questions, permission prompts, and which
@@ -293,5 +306,24 @@ final class ChatHistoryTests: XCTestCase {
         let items: [ChatItem] = [tool(1), tool(2), tool(3), .notice(id: 4, text: "n", ts: ts(4)), tool(5), tool(6), tool(7)]
         XCTAssertEqual(ChatHistory.toolRunFollowers(items), [2, 3, 6, 7])
         XCTAssertEqual(ChatHistory.toolRunFollowers(items, dayBreaks: [6]), [2, 3, 7])
+    }
+
+    /// The merge orders by time: an event with a missing or unparseable time sorts first, and
+    /// events at the same time keep their order (transcript before ledger, each in file order).
+    func testTimelineOrdersByTimeWithTiesInOrderAndBadTimesFirst() {
+        func prompt(_ text: String, _ ts: String) -> ChatEvent { ChatEvent(ts: ts, kind: .prompt, text: text) }
+        let transcript = [
+            prompt("t-late", ts(5)),
+            prompt("t-tie-1", ts(3)),
+            prompt("t-bad", "not a date"),
+            prompt("t-tie-2", ts(3)),
+            prompt("t-empty", ""),
+        ]
+        let ledger = [
+            ChatEvent(ts: "2026-09-21T10:03:00Z", kind: .ask),   // whole seconds: ties with ts(3)
+            ChatEvent(ts: ts(1), kind: .needs),
+        ]
+        let order = ChatHistory.timeline(transcript: transcript, ledger: ledger).map { $0.text ?? $0.kind.rawValue }
+        XCTAssertEqual(order, ["t-bad", "t-empty", "needs", "t-tie-1", "t-tie-2", "ask", "t-late"])
     }
 }
