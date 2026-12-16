@@ -41,11 +41,36 @@ public final class SessionManager: ObservableObject {
     @Published public private(set) var conversations: [UUID: Conversation] = [:]
     /// Each session's chat (its ledger, folded) — what the Chat view draws.
     @Published public private(set) var chats: [UUID: ChatTranscript] = [:]
+    /// Each ACP agent's last weekly reading, keyed by agent name (`SessionBackend.acp`): what the
+    /// status bar's usage pills show on every tab on that agent. Pushed by the agent, never polled;
+    /// `ProfileUsage.display` ages it out after `UsageMonitor.staleAfter`.
+    @Published public internal(set) var agentUsage: [String: ProfileUsage] = [:]
+    /// How many times each tab's chat was cleared this run (`clearChat`): its Chat view watches
+    /// this to drop the history it had paged in.
+    @Published public private(set) var chatClearCounts: [UUID: Int] = [:]
+    /// The selected tab's Activity panel (`ChatActivity`), newest first. Read only while the
+    /// panel is open (`refreshActivity`).
+    @Published public private(set) var activity: [UUID: [ActivityEntry]] = [:]
 
     /// Each live tab's driver — the one place its input goes. Which kind it is (PTY today)
     /// is decided when the tab is launched, so no input funnel asks again.
     var drivers: [UUID: SessionDriver] = [:]
     private var chatRefreshingIDs: Set<UUID> = []
+    private var activityRefreshingIDs: Set<UUID> = []
+    /// The transcript's size and mtime at the last activity read: unchanged means nothing to parse.
+    private var activityStamps: [UUID: [String]] = [:]
+    /// What each tab's live chat was read from last (`refreshChat`): unchanged means nothing to read.
+    private(set) var chatStamps: [UUID: ChatStamp] = [:]
+    /// Each transcript's newline count at its last chat read, advanced over appended bytes only,
+    /// so the tail read numbers its lines as a full read would.
+    private(set) var transcriptLineCounts: [String: ChatHistory.LineCount] = [:]
+    /// Each tab's chat anchor (`setChatAnchor`): the newest history item its Chat view has loaded.
+    private(set) var chatAnchors: [UUID: String] = [:]
+    /// Reads a tab's live chat window. A seam, so a test can count the reads `refreshChat` skips.
+    var liveChatRead: @Sendable (LiveChatRead) -> ChatTranscript = { read in
+        ChatHistory.live(base: read.base, session: read.session, transcriptPath: read.transcriptPath,
+                         tools: read.tools, lineCount: read.lineCount, after: read.anchor)
+    }
     /// ACP command output not yet published into `AgentSession.acpLiveOutput`: tab → call → data.
     var acpLivePending: [UUID: [String: String]] = [:]
     /// Tabs with a live-output flush scheduled (`acpLiveFlushScheduler`).
@@ -56,6 +81,13 @@ public final class SessionManager: ObservableObject {
     /// Each ACP tab's last `git ls-files` (`acpFiles`): when it started, and the listing (in
     /// flight or done; nil = it failed, and the entry is dropped once that is known).
     var acpFileLists: [UUID: (at: Date, files: Task<[String]?, Never>)] = [:]
+    /// Each ACP tab's background tracker (`AcpBackgroundTracker`), fed from `acpUpdate`.
+    var acpBackground: [UUID: AcpBackgroundTracker] = [:]
+    /// ACP tabs with a background publish scheduled (`acpLiveFlushScheduler`).
+    var acpBackgroundFlushScheduled: Set<UUID> = []
+    /// Each PTY tab's transcript folder: how far it has read, and what it found.
+    var transcriptBackground: [UUID: TranscriptBackgroundFolder] = [:]
+    var backgroundRefreshingIDs: Set<UUID> = []
     /// Runs a live-output flush later — 0.2 s, so a chatty command publishes at most five times a
     /// second per tab. Swappable so tests flush by hand.
     var acpLiveFlushScheduler: (@escaping @MainActor () -> Void) -> Void = { work in
@@ -728,11 +760,16 @@ public final class SessionManager: ObservableObject {
         }
         drivers[id] = nil
         acpFileLists[id] = nil
+        acpBackground[id] = nil
+        transcriptBackground[id] = nil
         clientToolBroker.failAll(token: session.token, message: "session closed")
         // Remove this session's on-disk hook state (log + injected settings).
         let sessionDir = supportDir.appendingPathComponent("sessions").appendingPathComponent(session.token)
         try? FileManager.default.removeItem(at: sessionDir)
         conversations[id] = nil
+        chatStamps[id] = nil
+        chatAnchors[id] = nil
+        if let path = session.transcriptPath { transcriptLineCounts[path] = nil }
         claudePIDResolved.remove(id)
         sessions.removeAll { $0.id == id }
         // Follow the deleted tab to its neighbor — the next one (which has shifted into the
@@ -828,6 +865,8 @@ public final class SessionManager: ObservableObject {
         drivers[id]?.terminate()
         drivers[id] = nil
         conversations[id] = nil
+        chatStamps[id] = nil
+        chatAnchors[id] = nil
         claudePIDResolved.remove(id)
         backfilledIDs.remove(id)
         sessions.remove(at: index)
@@ -1174,7 +1213,27 @@ public final class SessionManager: ObservableObject {
     public func answerAsk(_ id: UUID, questions: [AskQuestion], answers: [String]) -> Bool {
         guard let driver = drivers[id] else { return false }
         update(id) { $0.lastActivityAt = Date(); $0.needsAttention = false; $0.hasNotice = false }
-        return driver.answer(questions: questions, answers: answers)
+        // Recorded BEFORE the driver: an ACP answer surfaces the agent's next question at once,
+        // and this record must close the card it answers, not that one.
+        if let sid = sessions.first(where: { $0.id == id })?.claudeSessionID {
+            ChatLedger.append(ChatEvent(ts: Self.acpChatTimestamp(), kind: .answered,
+                                        questions: questions, answers: answers),
+                              base: supportDir, session: sid)
+        }
+        let taken = driver.answer(questions: questions, answers: answers)
+        refreshChat(id)
+        return taken
+    }
+
+    /// The question overlay's Cancel. A driver that told the agent closed the card itself (its
+    /// request was resolved); otherwise the card is closed here, so it does not reopen.
+    public func cancelAsk(_ id: UUID) {
+        guard let driver = drivers[id] else { return }
+        update(id) { $0.needsAttention = false; $0.hasNotice = false }
+        if !driver.cancelQuestion(), let sid = sessions.first(where: { $0.id == id })?.claudeSessionID {
+            ChatLedger.append(ChatEvent(ts: Self.acpChatTimestamp(), kind: .resolved), base: supportDir, session: sid)
+        }
+        refreshChat(id)
     }
 
     /// A permission prompt answered from the chat: the agent's "Yes". False when there was
@@ -1197,22 +1256,85 @@ public final class SessionManager: ObservableObject {
         drivers[id]?.interrupt()
     }
 
-    /// Re-read a session's chat ledger. Off-main, with an in-flight guard, like the transcript.
+    /// Re-read a session's live chat (transcript tail + ledger), off-main with an in-flight guard,
+    /// and only when one of its sources changed since the last read (`ChatStamp`).
     public func refreshChat(_ id: UUID) {
         guard let session = sessions.first(where: { $0.id == id }), let sid = session.claudeSessionID,
               !chatRefreshingIDs.contains(id) else { return }
-        chatRefreshingIDs.insert(id)
         let base = supportDir
         let transcript = session.transcriptPath
+        let anchor = chatAnchors[id]
+        let stamp = ChatStamp(transcript: transcript.map(FileStamp.init(path:)),
+                              ledger: FileStamp(path: ChatLedger.url(base: base, session: sid).path),
+                              anchor: anchor)
+        guard stamp != chatStamps[id] else { return }
+        chatRefreshingIDs.insert(id)
         let tools = session.backend.isACP
+        let previousCount = transcript.flatMap { transcriptLineCounts[$0] }
+        let read = liveChatRead
         Task.detached(priority: .utility) { [weak self] in
             // The live window: the newest items only (transcript + ledger, `ChatHistory`).
             // Anything older is paged in by the view as the reader scrolls up.
-            let chat = ChatHistory.live(base: base, session: sid, transcriptPath: transcript, tools: tools)
+            let lineCount = transcript.flatMap { ChatHistory.LineCount.counting(path: $0, from: previousCount) }
+            let chat = read(LiveChatRead(base: base, session: sid, transcriptPath: transcript,
+                                         tools: tools, lineCount: lineCount, anchor: anchor))
             await MainActor.run {
                 guard let self else { return }
                 self.chatRefreshingIDs.remove(id)
+                // Deleted meanwhile: what was read belongs to nothing, so nothing is kept.
+                guard self.sessions.contains(where: { $0.id == id }) else { return }
+                self.chatStamps[id] = stamp
+                if let transcript { self.transcriptLineCounts[transcript] = lineCount }
                 if self.chats[id] != chat { self.chats[id] = chat }
+            }
+        }
+    }
+
+    /// Anchor the tab's live chat to its Chat view's loaded history: with `ts` (the newest loaded
+    /// item's), the live window is everything from then on, so nothing falls between the two;
+    /// nil is the plain newest-`pageSize` window. A new anchor is a new read (`ChatStamp`).
+    public func setChatAnchor(_ tab: UUID, ts: String?) {
+        guard chatAnchors[tab] != ts, sessions.contains(where: { $0.id == tab }) else { return }
+        chatAnchors[tab] = ts
+        refreshChat(tab)
+    }
+
+    /// Clear Chat: hide everything in this tab's Chat window. A `.cleared` line appended to the
+    /// ledger is the whole record (it survives a relaunch); nothing is sent to the agent and the
+    /// transcript is not touched. The tab's live chat and anchor are dropped so the next refresh
+    /// redraws from the cut.
+    public func clearChat(_ tab: UUID) {
+        guard let sid = sessions.first(where: { $0.id == tab })?.claudeSessionID else { return }
+        ChatLedger.append(ChatEvent(ts: Self.acpChatTimestamp(), kind: .cleared), base: supportDir, session: sid)
+        chats[tab] = nil
+        chatAnchors[tab] = nil
+        chatClearCounts[tab, default: 0] += 1
+        refreshChat(tab)
+    }
+
+    /// A chat refresh is in flight for the tab.
+    func isRefreshingChat(_ id: UUID) -> Bool { chatRefreshingIDs.contains(id) }
+
+    /// Re-read a tab's activity from its transcript, off the main thread, only when the file
+    /// changed since the last read. A tab with no transcript yet has none.
+    public func refreshActivity(_ id: UUID) {
+        guard let session = sessions.first(where: { $0.id == id }),
+              !activityRefreshingIDs.contains(id) else { return }
+        guard let path = session.transcriptPath,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: path) else {
+            if activity[id] != [] { activity[id] = [] }
+            return
+        }
+        let stamp = [path, "\(attributes[.size] ?? 0)", "\(attributes[.modificationDate] ?? "")"]
+        guard stamp != activityStamps[id] else { return }
+        activityRefreshingIDs.insert(id)
+        Task.detached(priority: .utility) { [weak self] in
+            let entries = ChatActivity.read(transcriptPath: path)
+            await MainActor.run {
+                guard let self else { return }
+                self.activityRefreshingIDs.remove(id)
+                self.activityStamps[id] = stamp
+                if self.activity[id] != entries { self.activity[id] = entries }
             }
         }
     }
@@ -1285,7 +1407,9 @@ public final class SessionManager: ObservableObject {
                 guard let self else { return }
                 self.resolvingIDs.remove(id)
                 guard let path,
-                      self.sessions.first(where: { $0.id == id })?.transcriptPath != path else { return }
+                      let old = self.sessions.first(where: { $0.id == id }), old.transcriptPath != path
+                else { return }
+                if let stale = old.transcriptPath { self.transcriptLineCounts[stale] = nil }
                 self.update(id) { $0.transcriptPath = path }
                 self.refreshConversation(id)
             }

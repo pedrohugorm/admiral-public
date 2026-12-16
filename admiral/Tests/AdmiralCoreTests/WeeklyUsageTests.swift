@@ -390,6 +390,36 @@ final class WeeklyUsageTests: XCTestCase {
         XCTAssertTrue(StatusBarFit.isCut("~/work/app"))
     }
 
+    /// How each left chip gives up width is decided here, by its role and text, never in the view.
+    func testEachChipsShrinkIsDecidedByItsRoleAndText() {
+        XCTAssertEqual(StatusBarFit.shrink(role: StatusBarFit.Role.checklist, text: "2/5"), .never)
+        XCTAssertEqual(StatusBarFit.shrink(role: StatusBarFit.Role.context, text: "230k / 1M"), .wholeOrIcon,
+                       "a context value is never cut mid-number, though longer than 8 characters")
+        XCTAssertEqual(StatusBarFit.shrink(role: StatusBarFit.Role.context, text: "458k"), .wholeOrIcon)
+        XCTAssertEqual(StatusBarFit.shrink(role: "branch", text: "feature/ABC-1234"), .cut)
+        XCTAssertEqual(StatusBarFit.shrink(role: "profile", text: "default"), .wholeOrIcon, "a short word")
+    }
+
+    /// The context chip (whole or icon alone) beside a long branch and the checklist: it keeps its
+    /// text while it fits whole, then drops to its icon; the branch is cut, the checklist never.
+    func testTheContextChipIsWholeOrItsIconAlone() {
+        let branch = StatusBarFit.Chip(least: 30, ideal: 260, floor: StatusBarFit.cutFloor)
+        let checklist = chip(55, 55)
+        // A ring + "230k / 1M": 30 pt icon alone, 90 whole; its floor is its whole width.
+        let context = StatusBarFit.Chip(least: 30, ideal: 90, floor: 90)
+        let chips = [branch, checklist, context]
+        XCTAssertEqual(StatusBarFit.widths(150 + 55 + 90, chips: chips), [150, 55, 90], "at comfort, all text")
+        // Under comfort the room is shared evenly: at 235 both cut chips get 90, the context chip whole.
+        XCTAssertEqual(StatusBarFit.widths(235, chips: chips), [90, 55, 90])
+        // One point less and the context chip, short of whole, drops to its icon; the branch takes the room.
+        XCTAssertEqual(StatusBarFit.widths(234, chips: chips), [149, 55, 30], "icon alone, never a cut number")
+        XCTAssertEqual(StatusBarFit.widths(200, chips: chips), [115, 55, 30])
+        for room in stride(from: 0.0, through: 400, by: 1) {
+            let w = StatusBarFit.widths(room, chips: chips)[2]
+            XCTAssertTrue(w <= 30.001 || w >= 89.999, "\(room): context at \(w)")
+        }
+    }
+
     func testTheRightEndGivesUpOneThingAtATime() {
         typealias S = StatusBarFit.Step
         XCTAssertEqual(StatusBarFit.steps(hasPR: true, showsUsage: true), [
@@ -593,6 +623,34 @@ final class WeeklyUsageTests: XCTestCase {
     }
 
     private func defaults() -> UserDefaults { UserDefaults(suiteName: "admiral-usage-\(UUID().uuidString)")! }
+
+    func testAnAgentsStaleReadingHidesButAProfilesGoesUnknown() {
+        let now = Date()
+        let week = WeeklyUsage(utilization: 5, resetsAt: now.addingTimeInterval(6 * 86_400))
+        let late = now.addingTimeInterval(UsageMonitor.staleAfter + 1)
+        let agent = ProfileUsage(eligible: true, usage: week, readAt: now, agentName: "Builder")
+        XCTAssertTrue(agent.display(now: now).isKnown)
+        XCTAssertEqual(agent.display(now: late), .hidden, "stale agent reading")
+        XCTAssertEqual(ProfileUsage(eligible: true, usage: nil, readAt: nil, agentName: "Builder")
+            .display(now: now), .hidden, "no reading")
+        let over = now.addingTimeInterval(7 * 86_400)
+        let overAgent = ProfileUsage(eligible: true, usage: week, readAt: over, agentName: "Builder")
+        XCTAssertEqual(overAgent.display(now: over), .hidden, "week over")
+        let profile = ProfileUsage(eligible: true, usage: week, readAt: now)
+        XCTAssertEqual(profile.display(now: late), .unknown, "a profile's stale reading stays unknown")
+    }
+
+    func testAnAgentsReadingNamesTheAgentInItsTooltips() {
+        let now = Date()
+        let u = ProfileUsage(
+            eligible: true,
+            usage: WeeklyUsage(utilization: 5, resetsAt: now.addingTimeInterval(6 * 86_400)),
+            readAt: now, agentName: "Builder")
+        XCTAssertTrue(u.paceHelp(profile: "ignored", now: now, formatDate: { _ in "Thu" })
+            .hasPrefix("Weekly usage pace \u{2014} Agent \u{201C}Builder\u{201D}"))
+        XCTAssertTrue(u.percentHelp(profile: "ignored", now: now, formatDate: { _ in "Thu" })
+            .hasPrefix("Weekly limit used \u{2014} Agent \u{201C}Builder\u{201D}"))
+    }
 }
 
 private extension UsageDisplay {
