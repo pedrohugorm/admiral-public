@@ -26,6 +26,14 @@ extension SessionManager {
         AcpLog.url(base: base, session: session)
     }
 
+    /// Once at launch, after restore: drop ACP logs untouched for two weeks whose session is not
+    /// open (`AcpLog.prune`). Off-main — the folder can hold hundreds.
+    public func pruneAcpLogs(now: Date = Date()) {
+        let open = Set(sessions.compactMap(\.claudeSessionID))
+        let base = supportDir
+        Task.detached(priority: .utility) { AcpLog.prune(base: base, open: open, now: now) }
+    }
+
     /// A configured agent by name (case-insensitive, like `AcpAgentStore.agent(named:)`).
     func acpAgent(named name: String) -> AcpAgentConfig? {
         acpAgents().first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
@@ -158,8 +166,9 @@ extension SessionManager {
             return
         case .toolCallUpdate(_, nil, nil, _, nil, []):
             return
-        case let .toolCall(call, _, _, status, _, _), let .toolCallUpdate(call, status, _, _, _, _):
+        case let .toolCall(call, _, _, status, input, _), let .toolCallUpdate(call, status, _, _, input, _):
             closed = status == "completed" || status == "failed" ? call : nil
+            noteGitCommand(id, call: call, input: input, closed: closed != nil)
         default:
             closed = nil
         }
@@ -190,9 +199,21 @@ extension SessionManager {
     nonisolated static let acpLiveOutputCap = 8 * 1024
 
     /// The tab went idle or dead: no command of its turn is still running.
+    /// A tool call whose command runs git (or gh) may have moved a branch: once it ends, the
+    /// tab's branch is read on the next refresh instead of at the next poll — the only way an
+    /// Elsewhere agent's checkout is seen, since its `HEAD` cannot be stat'ed from here.
+    private func noteGitCommand(_ id: UUID, call: String, input: JSONValue?, closed: Bool) {
+        if let command = input?["command"]?.stringValue, Git.mentionsGit(command) {
+            acpGitCalls[id, default: []].insert(call)
+        }
+        guard closed, acpGitCalls[id]?.remove(call) != nil else { return }
+        askBranchRefresh(id)
+    }
+
     private func acpClearLiveOutput(_ id: UUID) {
         acpLivePending[id] = nil
         acpLiveClosed[id] = nil
+        acpGitCalls[id] = nil
         guard sessions.first(where: { $0.id == id })?.acpLiveOutput.isEmpty == false else { return }
         update(id) { $0.acpLiveOutput = [:] }
     }
@@ -261,11 +282,16 @@ extension SessionManager {
     /// A chat-ledger timestamp for an ACP event, to the millisecond like the mirror's lines.
     /// The ledger and the mirror are merged by time, so a whole-second stamp would sort a
     /// permission card BEFORE the prompt that led to it — and that prompt would close it.
-    nonisolated public static func acpChatTimestamp(_ now: Date = Date()) -> String {
+    /// One formatter, kept on the main actor (every caller is), instead of one built per stamp.
+    public static func acpChatTimestamp(_ now: Date = Date()) -> String {
+        acpChatFormatter.string(from: now)
+    }
+
+    private static let acpChatFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: now)
-    }
+        return f
+    }()
 
     /// The agent's open requests were answered or cancelled: their cards close.
     private func acpRequestsResolved(_ id: UUID) {
@@ -345,15 +371,16 @@ extension SessionManager {
         }
     }
 
-    /// How this tab reads git, and how often — decided here, once per tab kind: a PTY tab asks
-    /// the Mac every 2 s (as it always has); an ACP tab asks its agent's environment through
-    /// exec, every 5 s (each call is a `docker exec`), and only once the probe found git there.
+    /// Where a tab reads git — decided here, once per tab kind: a PTY tab asks the Mac; an ACP
+    /// tab asks its agent's environment through its runner (for an Elsewhere agent each call is
+    /// a `docker exec`), and only once the probe found git there. A runner on this Mac also
+    /// watches the repos' `HEAD` files, so a checkout is seen by a stat (`refreshGitBranch`).
     /// Nil = no git to ask; the branch is left alone rather than read from the wrong machine.
-    func gitAccess(for session: AgentSession) -> (runner: CommandRunner, interval: TimeInterval)? {
-        guard session.backend.isACP else { return (LocalCommandRunner(), 2) }
+    func gitAccess(for session: AgentSession) -> GitAccess? {
+        guard session.backend.isACP else { return GitAccess(runner: LocalCommandRunner(), watchesHead: true) }
         guard session.acpCapabilities?.isEnabled(.branch) == true,
               let runner = acpRunner(for: session) else { return nil }
-        return (runner, 5)
+        return GitAccess(runner: runner, watchesHead: runner is LocalCommandRunner)
     }
 
     static let acpFilesTTL: TimeInterval = 30

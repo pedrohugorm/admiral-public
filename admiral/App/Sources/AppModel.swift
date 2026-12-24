@@ -41,6 +41,8 @@ final class AppModel: ObservableObject {
     /// the sidebar every second and never fires).
     @Published private(set) var scheduleOverviews: [SchedulerService.Overview] = []
     private var scheduleOverviewsAt = Date.distantPast
+    /// The scratch reaper and the sleep sweep run every 30 s, not every tick.
+    private var idleSweep = Cadence(every: SessionManager.idleSweepInterval)
 
     func refreshScheduleOverviews() {
         scheduleOverviews = scheduler.overview()
@@ -1665,6 +1667,8 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
+            // Every restored tab is known now: a stale ACP log of a tab long closed can go.
+            sessions.pruneAcpLogs()
             // Serve the bridge tools over a loopback socket so bridge_mcp (running inside
             // an Admiral-hosted claude) can drive this app's sessions.
             // Serve on this instance's socket (profile-aware) — the same path exported to
@@ -2037,8 +2041,10 @@ final class AppModel: ObservableObject {
 
     private func tick() {
         sessions.refreshStatuses()
-        if scratchAutoClose { sessions.reapIdleScratchTabs() }
-        sessions.sleepIdleTabs()
+        if idleSweep.due() {
+            if scratchAutoClose { sessions.reapIdleScratchTabs() }
+            sessions.sleepIdleTabs()
+        }
         watchdog.tick()
         // After the watchdog: it may have just injected, which wakes the shared idle clock
         // and defers this nudge a cycle — one nudge per session per tick.

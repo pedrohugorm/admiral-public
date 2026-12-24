@@ -429,7 +429,8 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   permission and elicitation requests as Chat cards (never auto-approved). An accepted input
   is certain to go out (`acceptanceIsDelivery`), so `TabRun` never retypes into an ACP tab.
   Agents write no transcript Admiral can read, so `TranscriptMirror` writes a claude-shaped
-  **mirror** at `<base>/acp/<sid>.jsonl` (traffic log beside it, `<sid>.log`, bearer masked);
+  **mirror** at `<base>/acp/<sid>.jsonl` (traffic log beside it, `<sid>.log`, bearer masked,
+  rotated to `<sid>.log.1` past 5 MB, removed with the tab and pruned after 14 days closed — `AcpLog`);
   Chat, TabRun and the Anthropic endpoint read that like any transcript. A `usage_update`
   carrying `cost` (`queryFinished`) flushes the mirror, so a turn the agent started itself
   shows. A tool result there
@@ -498,6 +499,8 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   `CommandPalette.commands` so it shows in the ⌘/ palette (which doubles as the shortcuts
   cheat sheet). Forgetting the palette row is an easy miss.
 - When you change `SessionManager`/stores, add a fast unit test (they're ~ms).
+- A test that needs `UserDefaults` uses `makeTestDefaults()` (Tests/AdmiralCoreTests/TestDefaults.swift), never
+  `UserDefaults(suiteName:)`: a named suite leaves a plist in ~/Library/Preferences per test run.
 - New governance rule = a new Python rule in `hookd` (`src/hookd/hooks/rules/`), not
   anything in this repo. Assert the **exact** message string in its test; it is shown in the
   Claude Code UI.
