@@ -253,15 +253,18 @@ final class ClaudeProfilesTests: XCTestCase {
         let root = temporaryDirectory()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let (manager, _, store) = makeManagerWithStore(profiles: [ClaudeProfile(slug: "team")])
-        let before = try manager.openRunTab(name: "r1", cwd: root.path, scratch: true, provider: nil,
-                                            model: nil, effort: nil, outputSchema: nil, profile: nil).get()
+        let before = try manager.openRunTab(name: "r1", cwd: root.path, scratch: true,
+                                            target: .claude(provider: nil, model: "opus", effort: nil, profile: nil),
+                                            outputSchema: nil).get()
         XCTAssertNil(manager.sessions.first { $0.id == before.id }?.claudeProfile, "no fallback yet")
         store.setFallback("team")
-        let after = try manager.openRunTab(name: "r2", cwd: root.path, scratch: true, provider: nil,
-                                           model: nil, effort: nil, outputSchema: nil, profile: nil).get()
+        let after = try manager.openRunTab(name: "r2", cwd: root.path, scratch: true,
+                                           target: .claude(provider: nil, model: "opus", effort: nil, profile: nil),
+                                           outputSchema: nil).get()
         XCTAssertEqual(manager.sessions.first { $0.id == after.id }?.claudeProfile, "team")
-        let pinned = try manager.openRunTab(name: "r3", cwd: root.path, scratch: true, provider: nil,
-                                            model: nil, effort: nil, outputSchema: nil, profile: "default").get()
+        let pinned = try manager.openRunTab(name: "r3", cwd: root.path, scratch: true,
+                                            target: .claude(provider: nil, model: "opus", effort: nil, profile: "default"),
+                                            outputSchema: nil).get()
         XCTAssertNil(manager.sessions.first { $0.id == pinned.id }?.claudeProfile)
     }
 
@@ -269,8 +272,9 @@ final class ClaudeProfilesTests: XCTestCase {
         let root = temporaryDirectory()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let (manager, host, home) = makeManager(profiles: [ClaudeProfile(slug: "team")])
-        let tab = try manager.openRunTab(name: "nightly", cwd: root.path, scratch: true, provider: nil,
-                                         model: nil, effort: nil, outputSchema: nil, profile: "team").get()
+        let tab = try manager.openRunTab(name: "nightly", cwd: root.path, scratch: true,
+                                         target: .claude(provider: nil, model: "opus", effort: nil, profile: "team"),
+                                         outputSchema: nil).get()
         XCTAssertEqual(manager.sessions.first { $0.id == tab.id }?.claudeProfile, "team")
         XCTAssertEqual(host.lastEnv["CLAUDE_CONFIG_DIR"], ClaudeProfiles.configDir(slug: "team", defaultHome: home).path)
     }
@@ -278,8 +282,9 @@ final class ClaudeProfilesTests: XCTestCase {
     func testAScheduledRunOutsideARestrictedProfileSaysWhy() {
         let (manager, _, _) = makeManager(profiles: [
             ClaudeProfile(slug: "team", restrictsFolders: true, allowedFolders: ["/elsewhere"])])
-        guard case let .failure(error) = manager.openRunTab(name: "n", cwd: "/tmp", scratch: true, provider: nil,
-                                                            model: nil, effort: nil, outputSchema: nil, profile: "team")
+        guard case let .failure(error) = manager.openRunTab(name: "n", cwd: "/tmp", scratch: true,
+                                                            target: .claude(provider: nil, model: "opus", effort: nil, profile: "team"),
+                                                            outputSchema: nil)
         else { return XCTFail("must be refused") }
         XCTAssertTrue(error.message.contains("opens only in"), error.message)
         XCTAssertTrue(manager.sessions.isEmpty)

@@ -24,7 +24,7 @@ struct SettingsWindow: View {
 
     enum SettingsSection: String, CaseIterable, Identifiable {
         case appearance = "Appearance", sessions = "Sessions", workspaces = "Workspaces", profiles = "Profiles",
-             agents = "Agents",
+             agents = "Agents", chat = "Chat",
              watchdog = "Watchdog", tickets = "Tickets", bridge = "Bridge & API",
              notifications = "Notifications", experimental = "Experimental Features",
              shortcuts = "Shortcuts"
@@ -37,7 +37,8 @@ struct SettingsWindow: View {
             case .sessions: return ("terminal", "How new tabs launch, and what bash tabs reopen.")
             case .workspaces: return ("folder", "Folders you open tabs in, picked by name in New Session.")
             case .profiles: return ("person.crop.circle", "Claude accounts tabs can run under, and where.")
-            case .agents: return ("shippingbox","ACP agents tabs can run on — on this Mac or elsewhere.")
+            case .agents: return ("shippingbox", "ACP agents tabs can run on — on this Mac or elsewhere.")
+            case .chat: return ("bubble.left.and.bubble.right", "What the Chat view shows.")
             case .watchdog: return ("eye", "Goal nudges, the watchdog, and the rules it follows.")
             case .tickets: return ("ticket", "Ticket keys found in a session's chat, and their status.")
             case .bridge: return ("network", "The local API server, scratch tabs, and the bridge socket.")
@@ -138,6 +139,8 @@ struct SettingsWindow: View {
             ProfilesSettingsView()
         case .agents:
             AgentsSettingsView()
+        case .chat:
+            ChatSettingsView()
         case .appearance:
             AppearanceSettingsView()
         case .bridge:

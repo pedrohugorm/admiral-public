@@ -72,6 +72,7 @@ extension AppModel {
             @MainActor func refreshLikeTick() {
                 sessions.refreshStatuses()
                 sessions.refreshChat(tab.id)
+                sessions.refreshBackgroundWork(tab.id)
                 objectWillChange.send()
             }
 
