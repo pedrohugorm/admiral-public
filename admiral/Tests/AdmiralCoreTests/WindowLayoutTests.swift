@@ -24,6 +24,14 @@ final class WindowLayoutTests: XCTestCase {
         XCTAssertEqual(WindowLayout(.right).panes(footprint: false), [.detail, .sidebar])
     }
 
+    /// Activity sits between the detail and Footprint, on Footprint's side, in both positions.
+    func testActivitySitsBesideTheDetailOnFootprintsSide() {
+        XCTAssertEqual(WindowLayout(.left).panes(footprint: true, activity: true),
+                       [.sidebar, .detail, .activity, .footprint])
+        XCTAssertEqual(WindowLayout(.right).panes(footprint: false, activity: true), [.activity, .detail, .sidebar])
+        XCTAssertEqual(WindowLayout(.right).side(of: .activity), .left)
+    }
+
     /// The toolbar's ends toggle the panes at the window's ends.
     func testTheToolbarTogglesFollowTheEdges() {
         XCTAssertEqual(WindowLayout(.left).leadingToggle, .sidebar)

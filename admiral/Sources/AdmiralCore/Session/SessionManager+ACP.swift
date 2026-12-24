@@ -118,6 +118,11 @@ extension SessionManager {
                 self?.applyStatus(status, to: id)
                 // Idle (any way a turn ends, errors included) or dead: nothing of the turn still runs.
                 if status != .busy { self?.acpClearLiveOutput(id) }
+                // Dead: nothing it started runs. Idle (a cancel included): a foreground call that
+                // never completed never will.
+                if status == .shell { self?.acpResetBackground(id) } else if status != .busy {
+                    self?.acpAbortBackground(id)
+                }
             },
             phase: { [weak self] phase in
                 self?.acpPhaseChanged(
@@ -134,7 +139,8 @@ extension SessionManager {
             question: { [weak self] questions in self?.acpNeedsUser(id, .question(questions)) },
             requestResolved: { [weak self] in self?.acpRequestsResolved(id) },
             queueChanged: { [weak self] queued in self?.update(id) { $0.acpQueued = queued } },
-            update: { [weak self] event in self?.acpUpdate(id, event) },
+            update: { [weak self] event, replayed in self?.acpUpdate(id, event, replayed: replayed) },
+            onChildUpdate: { [weak self] session, events in self?.acpTrackChild(id, session, events) },
             configOptionsChanged: { [weak self] options in self?.update(id) { $0.acpConfigOptions = options } },
             log: { AcpLog.append($0, to: logURL) })
     }
@@ -146,9 +152,35 @@ extension SessionManager {
     /// by one flush per `acpLiveFlushScheduler` window, so a chatty command costs at most five
     /// publishes a second. That includes the bare `tool_call_update` each chunk rides on, which
     /// carries nothing else.
-    func acpUpdate(_ id: UUID, _ event: AcpUpdate) {
+    func acpUpdate(_ id: UUID, _ event: AcpUpdate, replayed: Bool = false) {
+        if case var .usage(context, weekly) = event {
+            // Stamped as it arrives, so the hover can say "as of"; a replay's has no time of its own.
+            let now = Date()
+            context.asOf = replayed ? .distantPast : now
+            let stored = sessions.first(where: { $0.id == id })?.contextUsage
+            if !Self.contextIsCurrent(stored, given: context, replayed: replayed, now: now) {
+                update(id) { $0.contextUsage = context }
+            }
+            // A replay's rate limit is history. The agent passes a reading on only when Claude Code
+            // emits a rate-limit event, which can be rare; the pills hide once it is stale.
+            if !replayed, let weekly,
+               case let .acp(agentName)? = sessions.first(where: { $0.id == id })?.backend {
+                agentUsage[agentName] = ProfileUsage(
+                    eligible: true, usage: weekly, readAt: Date(), agentName: agentName)
+            }
+            return
+        }
+        // A `session/load` replay is history: it may restore the slash commands, and nothing else —
+        // no background row (whatever it launched ended long ago), no activity, no live output.
+        if replayed {
+            if case .availableCommands(let commands) = event { update(id) { $0.acpCommands = commands } }
+            return
+        }
+        acpTrackBackground(id, event)
         let closed: String?
         switch event {
+        case .claudeTool:
+            return    // what a call is: nothing on the tab changes for it
         case let .terminalOutput(call, data):
             guard acpLiveClosed[id]?.contains(call) != true else { return }
             acpLivePending[id, default: [:]][call, default: ""] += data
@@ -163,23 +195,41 @@ extension SessionManager {
         default:
             closed = nil
         }
+        // A compaction that completed: the hover says when, for a while. A replay's is history.
+        let compacted = event == .compaction(status: "completed", error: nil)
         if let closed {
             acpLivePending[id]?[closed] = nil
             acpLiveClosed[id, default: []].insert(closed)
         }
         update(id) {
-            $0.lastActivityAt = Date()
+            touchActivity(&$0)
             if case .availableCommands(let commands) = event { $0.acpCommands = commands }
             if let closed { $0.acpLiveOutput[closed] = nil }
+            if compacted { $0.lastCompactionAt = Date() }
         }
     }
+
+    /// One agent update into a tab through the same path a live agent's take (`acpUpdate`), for a
+    /// probe or test that drives tabs without an agent. Nothing else calls it.
+    public func injectACPUpdate(_ id: UUID, _ event: AcpUpdate) { acpUpdate(id, event) }
+
+    /// The stored reading already says what `reading` says: the same numbers, and — for a live
+    /// reading — a time under `contextRestamp` old. Then nothing publishes: an agent reports usage
+    /// after every model query, and the "as of" in the hover only needs to move once a minute.
+    nonisolated static func contextIsCurrent(_ stored: ContextUsage?, given reading: ContextUsage, replayed: Bool,
+                                             now: Date) -> Bool {
+        guard let stored, stored.sameReading(reading) else { return false }
+        return replayed || now.timeIntervalSince(stored.asOf) < contextRestamp
+    }
+
+    nonisolated static let contextRestamp: TimeInterval = 60
 
     /// Publishes the output buffered since the last flush, each call kept to its last 8 KB.
     func acpFlushLiveOutput(_ id: UUID) {
         acpLiveFlushScheduled.remove(id)
         guard let pending = acpLivePending.removeValue(forKey: id), !pending.isEmpty else { return }
         update(id) { session in
-            session.lastActivityAt = Date()
+            touchActivity(&session)
             for (call, data) in pending {
                 let joined = (session.acpLiveOutput[call] ?? "") + data
                 session.acpLiveOutput[call] = joined.utf8Tail(Self.acpLiveOutputCap)
@@ -188,6 +238,19 @@ extension SessionManager {
     }
 
     nonisolated static let acpLiveOutputCap = 8 * 1024
+
+    /// Stamps an ACP tab's activity, at most once per `activityStampInterval`: a busy agent sends
+    /// many updates a second, and a stamp on each one republished the tab (and redrew the window)
+    /// on each. The readers of `lastActivityAt` all count minutes or seconds: the scratch reaper
+    /// (`IdleReapPolicy`, 30 min by default), tab sleep (`TabSleepPolicy`, hours) and the bridge
+    /// roster's `last_activity=Ns_ago`. A stamp up to 5 s old changes none of them.
+    func touchActivity(_ session: inout AgentSession) {
+        let now = now()
+        if let last = session.lastActivityAt, now.timeIntervalSince(last) < Self.activityStampInterval { return }
+        session.lastActivityAt = now
+    }
+
+    nonisolated static let activityStampInterval: TimeInterval = 5
 
     /// The tab went idle or dead: no command of its turn is still running.
     private func acpClearLiveOutput(_ id: UUID) {
@@ -278,6 +341,7 @@ extension SessionManager {
     /// environment, and — unless scratch — write the restore record, keeping the tab list's
     /// order (the upsert appends).
     private func acpSessionStarted(_ id: UUID, _ acpSessionID: String, capabilities: AcpCapabilities) {
+        acpResetBackground(id)
         update(id) {
             $0.acpSessionID = acpSessionID
             $0.connectError = nil
@@ -309,12 +373,14 @@ extension SessionManager {
         case .connecting, .ready:
             return
         case let .failed(message):
+            acpResetBackground(id)
             AcpLog.append("acp: session failed: \(message)", to: logURL)
             state = "failed"
             reason = message
             controller?.terminate()
             applyStatus(.shell, to: id)
         case .ended:
+            acpResetBackground(id)
             guard sessions.first(where: { $0.id == id })?.connectError == nil else { return }
             AcpLog.append("acp: agent connection closed", to: logURL)
             state = "ended"
@@ -407,7 +473,7 @@ extension SessionManager {
     public func sendACP(_ tab: UUID, text: String, mentions: [String]) -> Bool {
         guard let controller = acpController(for: tab),
               let session = sessions.first(where: { $0.id == tab }) else { return false }
-        update(tab) { $0.lastActivityAt = Date() }
+        update(tab) { touchActivity(&$0) }
         let links = mentions.map { AcpResourceLink(path: $0, cwd: session.cwd) }
         return controller.accept(Self.typedText(text), links: links)
     }

@@ -4,9 +4,9 @@ import UniformTypeIdentifiers
 import AdmiralCore
 
 /// The Chat rendering of a claude session: what you asked, what the agent said when it
-/// stopped, and the moments it needs you. Thinking never appears, nor do a PTY tab's tool
-/// calls (an ACP tab shows each as a `ToolCard`); while the agent works there is one
-/// "Working…" row, whose tooltip names its current action.
+/// stopped, and the moments it needs you. Thinking never appears; tool calls and hook notices
+/// show inline, or fold into one row per run when Settings → Chat says so (`ChatRows`); while
+/// the agent works there is one "Working…" row, whose tooltip names its current action.
 ///
 /// It only renders the ledger (`SessionManager.chats`) and types into the same PTY the
 /// Terminal view shows — it keeps no conversation state of its own, which is what keeps the
@@ -18,6 +18,10 @@ struct ChatView: View {
 
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var isAtBottom = true
+    /// A scroll gesture (or its momentum) is running.
+    @State private var scrolling = false
+    @State private var expandedRuns: Set<Int> = []
+    @Environment(\.chatActivityRunsStartExpanded) private var runsStartExpanded
 
     /// Older items paged in above the live window as the reader scrolls up (`ChatHistory`).
     /// Switching tabs frees them (the view is `.id`'d per session), and so does settling back at
@@ -29,16 +33,31 @@ struct ChatView: View {
     @State private var loadingHistory = false
     /// Bumped by a clear: a page read before it must not land after it.
     @State private var clearEpoch = 0
-    /// The latest scroll geometry: where the reader is, and how tall the content is.
-    @State private var viewportTop: CGFloat = 0
-    @State private var contentHeight: CGFloat = 0
-    /// Set just before a page is prepended: the reader's offset and the content height then.
-    /// When the taller content lays out, the offset is pushed down by exactly the added height,
-    /// so what they were reading stays put.
-    @State private var pendingPrepend: (top: CGFloat, height: CGFloat)?
+    /// The latest scroll geometry: where the reader is, and how tall the content is. In a box
+    /// SwiftUI doesn't observe: the offset changes every frame of a scroll, and as state each
+    /// write dirtied the whole (eager) column. Nothing draws from these; paging reads them.
+    @State private var geometry = ScrollGeometryBox()
+    /// Set just before a page is prepended: the reader's content offset and the content height
+    /// then. When the taller content lays out, the offset is pushed down by exactly the added
+    /// height, so what they were reading stays put.
+    @State private var pendingPrepend: (offset: CGFloat, height: CGFloat)?
 
     private var chat: ChatTranscript { model.sessions.chats[session.id] ?? .empty }
+    /// The open question the overlay is asking, if any: the one place that decides the overlay is up.
+    private var overlayAsk: (id: Int, questions: [AskQuestion])? {
+        chat.openAsk.flatMap { AskDraft.usesOverlay($0.questions) ? $0 : nil }
+    }
+
     private var isWorking: Bool { session.status == .busy && !chat.isWaiting }
+
+    /// One item, drawn tight against the tool call above it when it continues a run.
+    private func itemView(_ item: ChatItem, followers: Set<Int>) -> some View {
+        ChatItemView(item: item, session: session, turnTokensExpanded: model.turnTokensMode == .expanded)
+            .equatable()
+            // A run of tool calls reads as one group: each after the first
+            // takes back most of the stack's spacing.
+            .padding(.top, followers.contains(item.id) ? Self.toolRunGap - 18 : 0)
+    }
 
     /// The gap between consecutive tool cards (the list's own spacing is 18).
     private static let toolRunGap: CGFloat = 4
@@ -56,108 +75,345 @@ struct ChatView: View {
     }
 
     /// History first, then the live window — without an item both happen to hold. Once history
-    /// is loaded the live window is anchored to its newest item, so the two never part.
-    private var items: [ChatItem] { ChatHistory.merged(history: history, live: chat.items) }
+    /// is loaded the live window is anchored to its newest item, so the two never part. Built only
+    /// when either changes (`ChatTimeline.Memo`): the body runs far more often than that.
+    @State private var timelineMemo = ChatTimeline.Memo()
+    private var timeline: ChatTimeline {
+        timelineMemo.timeline(history: history, live: chat.items, options: timelineOptions)
+    }
+    private var timelineOptions: ChatTimeline.Options {
+        .init(showActivity: model.showToolCallsInChat, turnTokens: model.turnTokensMode)
+    }
+
+    /// Which rows are drawn as themselves (`ChatWindow`) — every other row is a spacer of its
+    /// measured height — as one small observable flag per row (`WindowedRow`), which this body never
+    /// reads: moving the window redraws only the rows that come in or go out, never this view.
+    @State private var windowBox = ChatWindowBox()
+    /// The reader's row-local choices (a tool card opened, a diff shown in full, turn tokens open,
+    /// a table's sideways offset), kept here by item so a row drawn again after a spell as a spacer
+    /// comes back as it was — and at the height it had.
+    @State private var rowChoices = ChatRowChoices()
+    @Environment(\.chatFullWidth) private var chatFullWidth
+
+    /// The column's spacing, and the first row's distance from its top (the vertical padding; the
+    /// history header, when shown, sits above that — an error far inside the window's margin).
+    private static let rowSpacing: CGFloat = 18
+    private static let rowsLeading: CGFloat = 22
+
+    /// `ADMIRAL_CHAT_WINDOWING=off` draws every row (for comparison). VoiceOver draws every row too:
+    /// a spacer is nothing to read, and VoiceOver moves through the rows, not the scroll position.
+    private static let windowingAllowed = ProcessInfo.processInfo.environment["ADMIRAL_CHAT_WINDOWING"] != "off"
+    private var windowing: Bool { Self.windowingAllowed && !NSWorkspace.shared.isVoiceOverEnabled }
+    private var items: [ChatItem] { timeline.items }
+
+    /// `ADMIRAL_CHAT_TABLE=off` brings back the SwiftUI column (`column`) instead of the AppKit
+    /// table (`ChatListView`), for comparison and as a fallback.
+    private static let tableAllowed = ProcessInfo.processInfo.environment["ADMIRAL_CHAT_TABLE"] != "off"
+
+    /// Bumped to take the table to the bottom (`scrollToBottom`).
+    @State private var bottomRequest = ChatListBottomRequest()
 
     var body: some View {
+        let _ = PerfCounters.countChatBody()
         VStack(spacing: 0) {
-            ScrollView {
-                // Eager, not lazy: the prepend math needs exact heights (a lazy stack only
-                // estimates rows it hasn't drawn), and paging keeps the list small.
-                VStack(alignment: .leading, spacing: 18) {
-                    historyHeader
-                    if items.isEmpty && historyExhausted { emptyState }
-                    let dayBreaks = ChatHistory.dayBreaks(items)
-                    let toolFollowers = ChatHistory.toolRunFollowers(items, dayBreaks: dayBreaks)
-                    ForEach(items) { item in
-                        if dayBreaks.contains(item.id) { DayDivider(ts: item.ts) }
-                        ChatItemView(item: item, session: session).equatable()
-                            // A run of tool calls reads as one group: each after the first
-                            // takes back most of the stack's spacing.
-                            .padding(.top, toolFollowers.contains(item.id) ? Self.toolRunGap - 18 : 0)
-                    }
-                    if isWorking {
-                        WorkingRow(session: session, since: chat.lastPromptTS, liveOutput: liveOutput)
+            conversation
+                .onChange(of: chat.items.count) { followTail(); fillIfShort(); dropHistoryIfFollowing() }
+                .onChange(of: isAtBottom) { _, atBottom in
+                    geometry.atBottomSince = atBottom ? Date() : nil
+                    guard atBottom else { return }
+                    Task {
+                        try? await Task.sleep(for: .seconds(Self.historyDropDwell + 0.1))
+                        dropHistoryIfFollowing()   // re-checks: they may have scrolled away again
                     }
                 }
-                .chatColumnWidth(alignment: .leading)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 22)
-                .padding(.horizontal, 28)
-            }
-            .scrollPosition($position)
-            // `visibleRect` is in content coordinates. `contentOffset` is not: on macOS it
-            // carries the toolbar's content inset, so "at the bottom" never quite held and the
-            // jump button stayed up while parked at the bottom.
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.visibleRect.maxY >= geo.contentSize.height - 40
-            } action: { _, atBottom in
-                if isAtBottom != atBottom { isAtBottom = atBottom }
-            }
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                geo.visibleRect.minY
-            } action: { _, top in
-                viewportTop = top
-                // Near the top of a chat the reader scrolled up through → the next older page.
-                // (`!isAtBottom`: before the opening scroll-to-bottom lands, the offset is 0.)
-                if top < 60, !isAtBottom, contentHeight > 0, pendingPrepend == nil { loadOlder() }
-            }
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                geo.contentSize.height
-            } action: { _, height in
-                contentHeight = height
-                guard let pending = pendingPrepend, height != pending.height else { return }
-                pendingPrepend = nil
-                position.scrollTo(y: pending.top + (height - pending.height))
-            }
-            .onChange(of: chat.items.count) { followTail(); fillIfShort(); dropHistoryIfFollowing() }
-            .onChange(of: isAtBottom) { _, atBottom in
-                guard atBottom else { return }
-                Task {
-                    try? await Task.sleep(for: .seconds(1))
-                    dropHistoryIfFollowing()   // re-checks: they may have scrolled away again
+                .onChange(of: session.transcriptPath) {
+                    forgetRows()
+                    fillIfShort()
                 }
-            }
-            .onChange(of: session.transcriptPath) { fillIfShort() }
-            // Clear Chat: the history paged in is from before the cut, and paging can't go past it.
-            // (`clearChat` already reset the anchor.)
-            .onChange(of: model.sessions.chatClearCounts[session.id]) {
-                clearEpoch += 1
-                history = []
-                // Not an end: past 30 post-clear items the first ones leave the live window and are
-                // paged back (`page` itself never goes past the cut).
-                pagingEnd.reset()
-                loadingHistory = false
-                pendingPrepend = nil
-                position.scrollTo(edge: .bottom)
-            }
-            .onChange(of: isWorking) { followTail() }
-            .onAppear {
-                position.scrollTo(edge: .bottom)
-                fillIfShort()
-            }
-            // The history goes with the view, so the live window goes back to the newest page.
-            .onDisappear { model.sessions.setChatAnchor(session.id, ts: nil) }
-            .overlay(alignment: .bottom) { jumpToLatest }
-            .environment(\.openURL, model.chatOpenURL)
-            .accessibilityIdentifier("chat-content")
+                // Clear Chat: the history paged in is from before the cut, and paging can't go past it.
+                // (`clearChat` already reset the anchor.)
+                .onChange(of: model.sessions.chatClearCounts[session.id]) {
+                    forgetRows()
+                    clearEpoch += 1
+                    history = []
+                    // Not an end: past 30 post-clear items the first ones leave the live window and are
+                    // paged back (`page` itself never goes past the cut).
+                    pagingEnd.reset()
+                    loadingHistory = false
+                    pendingPrepend = nil
+                    scrollToBottom(animated: false)
+                }
+                .onChange(of: isWorking) { followTail() }
+                .onAppear {
+                    geometry.atBottomSince = Date()
+                    scrollToBottom(animated: false)
+                    fillIfShort()
+                }
+                // The history goes with the view, so the live window goes back to the newest page.
+                .onDisappear { model.sessions.setChatAnchor(session.id, ts: nil) }
+                .overlay(alignment: .bottom) { jumpToLatest }
+                .environment(\.openURL, model.chatOpenURL)
+                .environment(\.modelRef, ModelRef(model: model))
 
+            if let ask = overlayAsk {
+                AskOverlay(
+                    questions: ask.questions,
+                    onSubmit: { model.answerAsk(ask.questions, answers: $0, for: session) },
+                    onCancel: { model.cancelAsk(session) })
+                    .id(ask.id)   // a new question starts a fresh draft
+            }
+            BackgroundStrip(session: session)
             if session.backend.isACP { AcpTabStrip(session: session) }
-            ChatComposer(session: session, isWorking: session.status == .busy, onSend: jumpToBottom)
+            ChatComposer(session: session, isWorking: session.status == .busy,
+                         overlayAskOpen: overlayAsk != nil, onSend: jumpToBottom)
         }
         .paneBackground(Theme.contentBackground)
     }
 
+    @ViewBuilder private var conversation: some View {
+        if Self.tableAllowed { table } else { column }
+    }
+
+    // MARK: - The table
+
+    /// The conversation as an AppKit table (`ChatListView`): only the rows on screen have views.
+    private var table: some View {
+        ChatListView(rows: listRows,
+                     render: ChatListRender(session: session, model: model, rowChoices: rowChoices,
+                                            turnTokensExpanded: model.turnTokensMode == .expanded,
+                                            toggleRun: toggleRun),
+                     options: timelineOptions, bottomRequest: bottomRequest,
+                     onAtBottom: { atBottom in if isAtBottom != atBottom { isAtBottom = atBottom } },
+                     onNearTop: { if !isAtBottom { loadOlder() } })
+            .overlay(alignment: .top) { loadingSpinner }
+    }
+
+    /// What the table shows, flat (`ChatList.rows`): the same rows, in the same order, as `column`.
+    private var listRows: [ChatListRow] {
+        let timeline = timeline
+        let working = isWorking ? ChatList.Input.Working(since: chat.lastPromptTS, liveOutput: liveOutput) : nil
+        return ChatList.rows(.init(timeline: timeline, header: showsHistoryHeader,
+                                   empty: timeline.items.isEmpty && historyExhausted, openRuns: expandedRuns,
+                                   runsStartOpen: runsStartExpanded, working: working))
+    }
+
+    private func toggleRun(_ id: Int) {
+        if expandedRuns.contains(id) { expandedRuns.remove(id) } else { expandedRuns.insert(id) }
+    }
+
+    /// To the bottom: the table's request, or the SwiftUI column's scroll position.
+    private func scrollToBottom(animated: Bool) {
+        if Self.tableAllowed {
+            bottomRequest.request(animated: animated)
+        } else if animated {
+            withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(edge: .bottom) }
+        } else {
+            position.scrollTo(edge: .bottom)
+        }
+    }
+
+    // MARK: - The SwiftUI column
+
+    /// The conversation as an eager SwiftUI column with far rows drawn as spacers (`ChatWindow`).
+    private var column: some View {
+        ScrollView {
+            // Eager, not lazy: the prepend math needs exact heights (a lazy stack only
+            // estimates rows it hasn't drawn), and paging keeps the list small.
+            VStack(alignment: .leading, spacing: 18) {
+                let timeline = timeline
+                if showsHistoryHeader { ChatHistoryHeader() }
+                if timeline.items.isEmpty && historyExhausted { ChatEmptyState() }
+                let dayBreaks = timeline.dayBreaks
+                let toolFollowers = timeline.toolFollowers
+                ForEach(timeline.rows) { row in
+                    WindowedRow(flag: windowBox.flag(row.id), box: windowBox, id: row.id) {
+                        // One unit per row (its day divider with it), measured as it is drawn.
+                        VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                            if dayBreaks.contains(row.id) { DayDivider(ts: row.ts) }
+                            switch row {
+                            case let .item(item):
+                                itemView(item, followers: toolFollowers)
+                            case let .activity(id, run):
+                                let open = runsStartExpanded || expandedRuns.contains(id)
+                                ActivityRunRow(summary: ChatRows.summary(run), open: open) {
+                                    if expandedRuns.contains(id) {
+                                        expandedRuns.remove(id)
+                                    } else {
+                                        expandedRuns.insert(id)
+                                    }
+                                }
+                                if open { ForEach(run) { itemView($0, followers: toolFollowers) } }
+                            }
+                        }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            rowMeasured(row.id, height: height)
+                        }
+                    }
+                }
+                if isWorking {
+                    WorkingRow(session: session, since: chat.lastPromptTS, liveOutput: liveOutput)
+                }
+            }
+            .environment(\.chatRowChoices, rowChoices)
+            // No hover while a scroll gesture runs: rows sliding under a still pointer each
+            // flipped their hover; it comes back as the scroll ends.
+            .allowsHitTesting(!scrolling)
+            .chatColumnWidth(alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 22)
+            .padding(.horizontal, 28)
+            .overlay(alignment: .top) { loadingSpinner }
+        }
+        // Commands only: the scroll view's per-frame write-back of where it is now is dropped
+        // (nothing reads it — `geometry` and `isAtBottom` say where the reader is), so a scroll
+        // dirties no state. Each `position.scrollTo` is still a change, so it still scrolls.
+        .scrollPosition(Binding(get: { position }, set: { _ in }))
+        .onScrollPhaseChange { _, phase in
+            if scrolling != phase.isScrolling { scrolling = phase.isScrolling }
+        }
+        // "At the bottom" is `ScrollFit.atBottom` (content coordinates, see there).
+        .onScrollGeometryChange(for: Bool.self) { geo in
+            ScrollFit(geo).atBottom
+        } action: { _, atBottom in
+            if isAtBottom != atBottom { isAtBottom = atBottom }
+        }
+        // Pinned to the bottom: a reader who was at the bottom stays there when the sizes change
+        // under them — the content grows (a Working row's live tail, a card opening), or the
+        // viewport shrinks (an ask overlay, a strip or a taller composer below it). The two-way
+        // binding did this by keeping `.edge(.bottom)`; commands-only, it is re-issued here.
+        // Decided on the geometry BEFORE the change (`old`), so a reader scrolled up is never
+        // moved; and only on a size change, never on a scroll (no state is written per frame).
+        .onScrollGeometryChange(for: ScrollFit.self) { geo in
+            ScrollFit(geo)
+        } action: { old, new in
+            windowBox.visibleHeight = new.containerHeight
+            guard old.sizeChanged(to: new), old.atBottom, pendingPrepend == nil else { return }
+            position.scrollTo(edge: .bottom)
+        }
+        .onScrollGeometryChange(for: ScrollSpot.self) { geo in
+            ScrollSpot(top: geo.visibleRect.minY, offset: geo.visibleRect.minY + geo.contentInsets.top)
+        } action: { _, spot in
+            let top = spot.top
+            geometry.top = top
+            geometry.offset = spot.offset
+            // Every half screen scrolled, the window of drawn rows moves with the reader.
+            // The window moves with the reader in steps of half a screen, two and a half screens
+            // drawn each way: a step brings in only half a screen of rows, two screens ahead.
+            if windowing, windowBox.nearsEdge(top: top) { scheduleWindowUpdate() }
+            // Near the top of a chat the reader scrolled up through → the next older page.
+            // (`!isAtBottom`: before the opening scroll-to-bottom lands, the offset is 0.)
+            // Read it a screen and a half ahead, so it is there before the reader reaches the top
+            // (the restore keeps them in place wherever they are).
+            if top < max(60, windowBox.visibleHeight * 1.5), !isAtBottom, geometry.height > 0,
+               pendingPrepend == nil { loadOlder() }
+        }
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.containerSize.width
+        } action: { _, width in
+            windowBox.width = width
+            windowKeyChanged()
+        }
+        .onChange(of: chatFullWidth) { windowKeyChanged() }
+        .onChange(of: timelineOptions) { windowKeyChanged() }
+        // VoiceOver on: every row drawn (a spacer is nothing to read); off: the window again.
+        .onReceive(NSWorkspace.shared.publisher(for: \.isVoiceOverEnabled).dropFirst()
+            .receive(on: RunLoop.main)) { _ in
+            windowBox.drawAll()
+            scheduleWindowUpdate()
+        }
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentSize.height
+        } action: { _, height in
+            geometry.height = height
+            guard let pending = pendingPrepend, height != pending.height else { return }
+            pendingPrepend = nil
+            PerfCounters.lastRestore = (pending.height, height)
+            position.scrollTo(y: pending.offset + (height - pending.height))
+        }
+        .onChange(of: history.count) { scheduleWindowUpdate() }
+        .accessibilityIdentifier("chat-content")
+    }
+
+    // MARK: - Drawn rows
+
+    /// A row drew at `height`. One above the reader that changed (its item updated while it was a
+    /// spacer) would move what they read: the offset follows it, summed over the pass and issued
+    /// once (`updateWindow`) — never while they are at the bottom, where the pin keeps them.
+    private func rowMeasured(_ id: Int, height: CGFloat) {
+        guard windowing else { return }
+        if windowBox.window.heights[id] == nil { PerfCounters.firstMeasures += 1 }
+        if let old = windowBox.window.record(id, height: Double(height)), pendingPrepend == nil, !isAtBottom,
+           let top = windowBox.window.top(of: id, in: timeline.rows.map(\.id), spacing: Self.rowSpacing,
+                                          leading: Self.rowsLeading),
+           top + old <= geometry.top {
+            windowBox.shift += Double(height) - old
+        }
+        scheduleWindowUpdate()
+    }
+
+    /// The column's width, the full-width setting or the row choices changed: every row is drawn
+    /// again (each reports a height that changed), then the window is worked out anew. The width is
+    /// the column's own (capped unless full width), so a resize past the cap changes nothing.
+    private func windowKeyChanged() {
+        let column = min(max(windowBox.width - 56, 0), ChatColumn.maxWidth(fullWidth: chatFullWidth))
+        let key = ChatWindow.Key(width: Double(column), options: timelineOptions)
+        guard windowBox.window.reset(for: key) else { return }
+        // Heights of rows not in the chat now are of the old width or choices: they go.
+        windowBox.window.retain(only: Set(timeline.rows.map(\.id)), bound: 0)
+        windowBox.drawAll()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { updateWindow() }
+    }
+
+    /// Another transcript, or the chat was cleared: item ids may be reused, so nothing kept by id
+    /// still holds — times, heights, row choices.
+    private func forgetRows() {
+        timelineMemo.reset()
+        windowBox.window.forgetAll()
+        windowBox.drawAll()
+        rowChoices.reset()
+    }
+
+    /// One update per run of the loop, however many rows measured meanwhile.
+    private func scheduleWindowUpdate() {
+        guard !windowBox.scheduled else { return }
+        windowBox.scheduled = true
+        DispatchQueue.main.async {
+            windowBox.scheduled = false
+            updateWindow()
+        }
+    }
+
+    private func updateWindow() {
+        guard windowing else {
+            windowBox.drawAll()
+            return
+        }
+        if windowBox.shift != 0, pendingPrepend == nil, !isAtBottom {
+            position.scrollTo(y: geometry.offset + CGFloat(windowBox.shift))
+        }
+        windowBox.shift = 0
+        let timeline = timeline
+        let ids = timeline.rows.map(\.id)
+        windowBox.window.retain(only: Set(ids))
+        let visible = Double(max(windowBox.visibleHeight, 300))
+        let drawn = windowBox.window.drawn(ids: ids, keep: windowBox.drawnIDs(ids), always: timeline.alwaysDrawn,
+                                           spacing: Self.rowSpacing, leading: Self.rowsLeading,
+                                           top: Double(geometry.top), height: visible,
+                                           margin: visible * ChatWindowBox.margin)
+        windowBox.apply(drawn: drawn, ids: ids, top: geometry.top, visible: CGFloat(visible))
+        PerfCounters.windowMoves += 1
+    }
+
     private func followTail() {
         guard isAtBottom else { return }
-        withAnimation(.easeOut(duration: 0.15)) { position.scrollTo(edge: .bottom) }
+        scrollToBottom(animated: true)
     }
 
     /// Sending a message takes the reader to the bottom and keeps following, so their prompt,
     /// and the reply after it, land in view.
     private func jumpToBottom() {
         isAtBottom = true
-        withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(edge: .bottom) }
+        scrollToBottom(animated: true)
     }
 
     // MARK: - Paging
@@ -195,10 +451,12 @@ struct ChatView: View {
                 guard !page.items.isEmpty else { return }
                 if opening {
                     history = page.items + history
-                    position.scrollTo(edge: .bottom)
+                    scrollToBottom(animated: false)
                 } else {
-                    pendingPrepend = (viewportTop, contentHeight)
+                    // The SwiftUI column restores the reader by this; the table keeps their place itself.
+                    if !Self.tableAllowed { pendingPrepend = (geometry.offset, geometry.height) }
                     history = page.items + history
+                    PerfCounters.pageLoads += 1
                 }
                 // The live window follows the history from here on: everything after its newest item.
                 model.sessions.setChatAnchor(session.id, ts: history.last?.ts)
@@ -211,14 +469,23 @@ struct ChatView: View {
     /// returns to the newest page (an anchored one grows, and its reads get dearer, with every
     /// message). Scrolling up pages it back in.
     private func dropHistoryIfFollowing() {
+        // Only after a good while at the bottom: a reader going back and forth across the seam of a
+        // page they paged in is not done with it, and each drop made the next scroll up read, draw
+        // and measure that page again.
+        guard let since = geometry.atBottomSince,
+              Date().timeIntervalSince(since) >= Self.historyDropDwell else { return }
         guard ChatHistory.shouldDropHistory(historyCount: history.count, liveCount: chat.items.count,
                                             atBottom: isAtBottom,
                                             paging: loadingHistory || pendingPrepend != nil) else { return }
         history = []
+        PerfCounters.historyDrops += 1
         pagingEnd.reset()
         model.sessions.setChatAnchor(session.id, ts: nil)
-        position.scrollTo(edge: .bottom)
+        scrollToBottom(animated: false)
     }
+
+    /// How long the reader stays at the bottom before the paged-in history goes.
+    private static let historyDropDwell: TimeInterval = 15
 
     /// Nothing older than what is shown now. Against the CURRENT first item: while no history is
     /// loaded that is the live window's, which slides as the agent writes.
@@ -232,31 +499,24 @@ struct ChatView: View {
         return text == ChatHistory.chatClearedNotice || text == ChatHistory.clearedNotice
     }
 
-    @ViewBuilder private var historyHeader: some View {
-        if loadingHistory {
-            HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
-        } else if historyExhausted, !items.isEmpty, !startsAtClear {
-            Text("Beginning of conversation")
-                .font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
-                .frame(maxWidth: .infinity)
-        }
-    }
+    /// "Beginning of conversation" once paging found nothing older (not while a page loads). The
+    /// loading spinner is not a row here: see `loadingSpinner`.
+    private var showsHistoryHeader: Bool { !loadingHistory && historyExhausted && !items.isEmpty && !startsAtClear }
 
-    private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Nothing here yet.").font(.system(size: 14, weight: .medium))
-            Text("Messages to and from this session show here.")
-                .font(.system(size: 12.5))
-                .foregroundStyle(Theme.secondaryText)
+    /// While an older page loads: a spinner in the column's top padding, over the content rather
+    /// than a row in it. As a row it pushed everything below it down 34 pt the moment loading
+    /// began, and the prepend restore (measured once the page lands) kept the reader there.
+    @ViewBuilder private var loadingSpinner: some View {
+        if loadingHistory {
+            ProgressView().controlSize(.small).padding(.top, 3)
         }
-        .padding(.top, 30)
     }
 
     @ViewBuilder private var jumpToLatest: some View {
         if !isAtBottom {
             Button {
                 isAtBottom = true
-                withAnimation(.easeOut(duration: 0.2)) { position.scrollTo(edge: .bottom) }
+                scrollToBottom(animated: true)
             } label: {
                 Label("Jump to latest", systemImage: "arrow.down")
                     .font(.system(size: 12, weight: .semibold))
@@ -265,7 +525,180 @@ struct ChatView: View {
                     .background(Rectangle().fill(accentStyle.color).shadow(radius: 6, y: 2))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("chat-jump-to-latest")
             .padding(.bottom, 12)
+        }
+    }
+}
+
+/// `ChatView`'s scroll geometry, kept outside SwiftUI's state (see `ChatView.geometry`).
+/// `ChatView`'s drawn-rows bookkeeping, outside SwiftUI's state: written as rows measure and as the
+/// reader scrolls, read when the window is worked out.
+@MainActor private final class ChatWindowBox {
+    var window = ChatWindow()
+    var visibleHeight: CGFloat = 0
+    var width: CGFloat = 0
+    var scheduled = false
+    /// Height changes above the reader this pass, to keep them in place.
+    var shift: Double = 0
+    /// Each row's drawn flag; a row seen for the first time is drawn (it is not measured yet).
+    private var flags: [Int: RowDrawFlag] = [:]
+    /// The offsets the last window was worked out for (drawn `margin` screens each way).
+    private var centre: (top: CGFloat, visible: CGFloat)?
+
+    /// A row seen for the first time is drawn unless its height is known from before (a page
+    /// paged in again): then it starts as its spacer, and the window draws it if it is near.
+    func flag(_ id: Int) -> RowDrawFlag {
+        if let flag = flags[id] { return flag }
+        let flag = RowDrawFlag()
+        flag.drawn = window.heights[id] == nil
+        flags[id] = flag
+        return flag
+    }
+
+    func drawnIDs(_ ids: [Int]) -> Set<Int> { Set(ids.filter { flags[$0]?.drawn ?? true }) }
+
+    /// Screens drawn each way from where the window was worked out, and how far the reader moves
+    /// before it is worked out again: small steps, each bringing in few rows, well ahead of them.
+    static let margin: Double = 2.5
+    static let step: CGFloat = 0.5
+
+    /// Draw every row (a new width or choices, VoiceOver, windowing off). Once, until a window is
+    /// worked out again.
+    func drawAll() {
+        guard !allDrawn else { return }
+        for flag in flags.values { flag.set(true) }
+        centre = nil
+        allDrawn = true
+    }
+    private var allDrawn = false
+
+    func apply(drawn: Set<Int>, ids: [Int], top: CGFloat, visible: CGFloat) {
+        // Rows gone from the chat lose their flags now: one coming back is new, and drawn.
+        if flags.count > ids.count {
+            let shown = Set(ids)
+            flags = flags.filter { shown.contains($0.key) }
+        }
+        for id in ids { flag(id).set(drawn.contains(id)) }
+        centre = (top, visible)
+        allDrawn = false
+    }
+
+    /// The reader moved a step from where the window was worked out (or none is).
+    func nearsEdge(top: CGFloat) -> Bool {
+        guard let centre else { return true }
+        return abs(top - centre.top) > centre.visible * Self.step
+    }
+}
+
+/// Whether one chat row is drawn as itself or as a spacer (`WindowedRow` reads it, nothing else).
+@MainActor @Observable final class RowDrawFlag {
+    var drawn = true
+    func set(_ value: Bool) { if drawn != value { drawn = value } }
+}
+
+/// One chat row: itself, or — far from the reader, once measured — a clear spacer of exactly the
+/// height it took. Reads its own flag, so a window move redraws only the rows it changes.
+private struct WindowedRow<Content: View>: View {
+    let flag: RowDrawFlag
+    let box: ChatWindowBox
+    let id: Int
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if !flag.drawn, let height = box.window.heights[id] {
+            Color.clear.frame(height: height)
+        } else {
+            content()
+        }
+    }
+}
+
+private final class ScrollGeometryBox {
+    /// Since when the reader has been at the bottom (nil: not there).
+    var atBottomSince: Date?
+    /// `visibleRect.minY`: where the reader is in the content (paging's "near the top").
+    var top: CGFloat = 0
+    /// The same place as `ScrollPosition.scrollTo(y:)` takes it: that call puts `y` at the scroll
+    /// view's top edge, under the toolbar, so it is `top` plus the top content inset (measured on
+    /// macOS 27: `scrollTo(y: 1000)` leaves `top` and `contentOffset.y` at 948 under a 52 pt inset).
+    /// Restoring a prepend from `top` itself landed the reader that inset above where they were.
+    var offset: CGFloat = 0
+    var height: CGFloat = 0
+}
+
+/// The scroll geometry that decides "at the bottom" (the jump button, following the tail, pinning),
+/// in one place so they cannot disagree.
+private struct ScrollFit: Equatable {
+    var visibleMaxY: CGFloat
+    var contentHeight: CGFloat
+    var containerHeight: CGFloat
+    var insetBottom: CGFloat
+
+    init(_ geo: ScrollGeometry) {
+        visibleMaxY = geo.visibleRect.maxY
+        contentHeight = geo.contentSize.height
+        containerHeight = geo.containerSize.height
+        insetBottom = geo.contentInsets.bottom
+    }
+
+    /// `visibleRect` is in content coordinates (`contentOffset` is not: on macOS it carries the
+    /// toolbar's inset). Within 40 pt counts.
+    var atBottom: Bool { visibleMaxY >= contentHeight - 40 }
+
+    /// The content or the viewport changed size (not merely scrolled).
+    func sizeChanged(to new: ScrollFit) -> Bool {
+        contentHeight != new.contentHeight || containerHeight != new.containerHeight
+            || insetBottom != new.insetBottom
+    }
+}
+
+/// Where the reader is, both ways (`ScrollGeometryBox.top` / `.offset`).
+private struct ScrollSpot: Equatable {
+    var top: CGFloat
+    var offset: CGFloat
+}
+
+/// "Beginning of conversation": paging found nothing older.
+private struct ChatHistoryHeader: View {
+    var body: some View {
+        Text("Beginning of conversation")
+            .font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
+            .frame(maxWidth: .infinity)
+    }
+}
+
+private struct ChatEmptyState: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Nothing here yet.").font(.system(size: 14, weight: .medium))
+            Text("Messages to and from this session show here.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(Theme.secondaryText)
+        }
+        .padding(.top, 30)
+    }
+}
+
+/// One row of the table (`ChatListView`): the view the SwiftUI column draws for it.
+struct ChatListRowContent: View {
+    let row: ChatListRow
+    let session: AgentSession
+    let turnTokensExpanded: Bool
+    let toggleRun: (Int) -> Void
+
+    var body: some View {
+        switch row.content {
+        case .header: ChatHistoryHeader()
+        case .empty: ChatEmptyState()
+        case let .day(ts): DayDivider(ts: ts)
+        case let .item(item):
+            ChatItemView(item: item, session: session, turnTokensExpanded: turnTokensExpanded).equatable()
+        case let .run(id, items, open):
+            ActivityRunRow(summary: ChatRows.summary(items), open: open) { toggleRun(id) }
+        case let .working(since, liveOutput):
+            WorkingRow(session: session, since: since, liveOutput: liveOutput)
+        case .end: Color.clear.frame(height: 0)
         }
     }
 }
@@ -276,17 +709,28 @@ struct ChatView: View {
 /// session's status and activity fields) doesn't rebuild rows whose content is unchanged —
 /// a rebuild clears any text the reader has selected, which made copying impossible.
 private struct ChatItemView: View, Equatable {
-    @EnvironmentObject var model: AppModel
+    /// Not `@EnvironmentObject`: observing the model re-ran every row's body on every change of any
+    /// tab (equatable or not, an observed object invalidates its views directly). A row needs the
+    /// model only to answer a card; what it draws comes in as properties.
+    @Environment(\.modelRef) private var modelRef
     let item: ChatItem
     let session: AgentSession
+    /// Settings → Chat's turn tokens shown open (a usage row's starting state).
+    var turnTokensExpanded = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.item == rhs.item && lhs.session.id == rhs.session.id
             && lhs.session.avatarColorHex == rhs.session.avatarColorHex
             && lhs.session.avatarSymbolName == rhs.session.avatarSymbolName
+            && lhs.turnTokensExpanded == rhs.turnTokensExpanded
     }
 
     var body: some View {
+        let _ = PerfCounters.countChatItemBody()
+        content.environment(\.chatItemID, item.id)
+    }
+
+    @ViewBuilder private var content: some View {
         switch item {
         case let .prompt(_, text, source, ts):
             PromptBubble(text: text, source: source, ts: ts, cwd: session.cwd)
@@ -294,19 +738,24 @@ private struct ChatItemView: View, Equatable {
         case let .reply(_, text, ts):
             ReplyView(text: text, ts: ts, session: session)
                 .contextMenu { CopyButton(text: text) }
-        case let .ask(_, questions, _, open):
-            if open {
-                AskCard(questions: questions) { model.answerAsk(questions, answers: $0, for: session) }
+        case let .ask(_, questions, _, open, answers):
+            if open, AskDraft.usesOverlay(questions) {
+                AskPendingRow(count: questions.count)
+            } else if open {
+                AskCard(questions: questions) { modelRef.model?.answerAsk(questions, answers: $0, for: session) }
             } else {
-                AskSummary(questions: questions)
+                AskSummary(questions: questions, answers: answers)
             }
         case let .needs(_, text, _, open):
             if open { NeedsCard(text: text, session: session) } else { EmptyView() }
-        case let .notice(_, text, ts):
+        case let .notice(_, text, ts), let .hook(_, text, ts):
             NoticeLine(text: text, ts: ts)
                 .contextMenu { CopyButton(text: text) }
         case let .tool(_, tool, _):
             ToolCard(tool: tool)
+        case let .usage(id, tokens, _):
+            TurnTokensFooter(tokens: tokens, expanded: turnTokensExpanded, choiceKey: "tokens:\(id)")
+                .padding(.leading, ChatMetrics.avatar + 10)   // under the reply's text, not its avatar
         }
     }
 }
@@ -389,6 +838,39 @@ private struct HoverReveal: ViewModifier {
 
 extension View {
     fileprivate func revealed(when visible: Bool) -> some View { modifier(HoverReveal(visible: visible)) }
+
+    /// `revealed(when:)` for a row's hover controls: shown while `flag` is on or `pinned` holds.
+    /// The flag is read here, in the controls, and not in the row's body (`HoverFlag`).
+    fileprivate func revealed(by flag: HoverFlag, or pinned: Bool) -> some View {
+        modifier(FlagReveal(flag: flag, pinned: pinned))
+    }
+}
+
+/// Whether the pointer is over a chat row. The row keeps one, `.onHover` writes it, and only the
+/// controls it reveals read it (`revealed(by:or:)`), so a flip redraws those controls and never
+/// the row. As the row's own `@State`, every flip re-ran the row's body — styling the whole
+/// message again, which handed SwiftUI new text to measure and re-laid out the chat column. While
+/// a chat scrolls under a still pointer, every row passing it flips twice.
+///
+/// Made with the row (an `@State` initial value), never on its first hover: made then, it wrote
+/// the row's state, so every row that slid under a still pointer during a scroll re-ran its body
+/// once. The initial value is evaluated again whenever the row's struct is rebuilt and SwiftUI
+/// keeps the first, but a chat row is rebuilt only when its item changes (`ChatItemView` is
+/// equatable), so the spare allocations are few and small.
+@MainActor @Observable final class HoverFlag {
+    var on = false
+
+    init() { PerfCounters.hoverFlags += 1 }
+
+    /// Writes only a change (an `@Observable` set notifies even when the value is the same).
+    func set(_ hovering: Bool) { if on != hovering { on = hovering } }
+}
+
+private struct FlagReveal: ViewModifier {
+    let flag: HoverFlag
+    let pinned: Bool
+
+    func body(content: Content) -> some View { content.revealed(when: flag.on || pinned) }
 }
 
 /// Chat text with the file paths in it made clickable, the way claude's own output is in a
@@ -398,6 +880,18 @@ enum ChatText {
     /// that `GroupMention` would route on is drawn in that member's color (`@all` in accent).
     static func attributed(_ text: String, cwd: String, mentions: [String: Color] = [:],
                            accent: AccentStyle) -> AttributedString {
+        // A message never changes once shown, and its styling (markdown, links found on disk) was
+        // redone every time its row was drawn again: kept per text, cwd and accent.
+        guard mentions.isEmpty else { return styled(text, cwd: cwd, mentions: mentions, accent: accent) }
+        let key = "\(accent.choice)|\(accent.systemRevision)|\(cwd)|\(text)"
+        if let kept = ChatTextCache.attributed(key) { return kept }
+        let made = styled(text, cwd: cwd, mentions: mentions, accent: accent)
+        ChatTextCache.keep(made, for: key)
+        return made
+    }
+
+    private static func styled(_ text: String, cwd: String, mentions: [String: Color],
+                               accent: AccentStyle) -> AttributedString {
         var attributed = AssistantText.styled(text, accent: accent)
         let plain = String(attributed.characters)
         if !mentions.isEmpty {
@@ -433,6 +927,8 @@ enum ChatText {
 /// file paths clickable. Each block stays selectable.
 struct ChatMarkdownView: View {
     @Environment(\.accentStyle) private var accentStyle
+    /// The chat item this message is (a Chat row), for keys of the reader's choices in it.
+    @Environment(\.chatItemID) private var chatItemID
     let text: String
     let cwd: String
     var fontSize: CGFloat = 14
@@ -440,13 +936,13 @@ struct ChatMarkdownView: View {
     var mentions: [String: Color] = [:]
 
     var body: some View {
-        let blocks = ChatMarkdown.blocks(text)
+        let blocks = ChatTextCache.blocks(text)
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(blocks.indices, id: \.self) { i in block(blocks[i]) }
+            ForEach(blocks.indices, id: \.self) { i in block(blocks[i], index: i) }
         }
     }
 
-    @ViewBuilder private func block(_ block: ChatBlock) -> some View {
+    @ViewBuilder private func block(_ block: ChatBlock, index: Int) -> some View {
         switch block {
         case let .paragraph(text):
             Text(ChatText.attributed(text, cwd: cwd, mentions: mentions, accent: accentStyle))
@@ -460,18 +956,21 @@ struct ChatMarkdownView: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         case let .code(_, code):
+            // Its scroller is an overlay one, whatever the system's style (`overlayHorizontalScroller`).
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
                     .font(.system(size: fontSize - 1.5, design: .monospaced))
                     .textSelection(.enabled)
                     .fixedSize()
                     .padding(10)
+                    .overlayHorizontalScroller()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 8).fill(Theme.planCardBackground))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.bubbleBorder))
         case let .table(header, rows):
-            ChatTableView(header: header, rows: rows, cwd: cwd, fontSize: fontSize)
+            ChatTableView(header: header, rows: rows, cwd: cwd, fontSize: fontSize,
+                          offsetKey: chatItemID.map { "table:\($0):\(index)" })
         }
     }
 }
@@ -482,18 +981,64 @@ struct ChatMarkdownView: View {
 private struct ChatTableView: View {
     @Environment(\.accentStyle) private var accentStyle
     static let maxCellWidth: CGFloat = 360
+    /// The trailing fade that says a wide table goes on.
+    static let fadeWidth: CGFloat = 24
 
     let header: [String]
     let rows: [[String]]
     let cwd: String
     let fontSize: CGFloat
 
-    @State private var hovering = false
+    @State private var hover = HoverFlag()
     @State private var copied = false
+    @State private var moreToTheRight = false
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.chatOpenWindow) private var chatOpenWindow
+    @Environment(\.chatRowChoices) private var choices
+    /// Commands only (scrolling back to where the reader left it); where it is now goes to
+    /// `ChatRowChoices.offsets`, so a table drawn again after a spell as a spacer comes back there.
+    @State private var sideways = ScrollPosition(edge: .leading)
+
+    /// Where its sideways offset is kept: by chat item and table, so two identical tables keep
+    /// their own; nil outside a Chat row (nothing is kept).
+    var offsetKey: String?
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            grid
+        // An overlay scroller, as a code block has, whatever the system's style: SwiftUI's own one
+        // follows a legacy style (a mouse attached) and arrives a layout pass late, 17 pt taller,
+        // which moved a reader 17 pt per wide table in a page loaded above them
+        // (`overlayHorizontalScroller`).
+        ScrollView(.horizontal, showsIndicators: false) {
+            grid.overlayHorizontalScroller()
+        }
+        .scrollPosition(Binding(get: { sideways }, set: { _ in }))
+        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x } action: { _, x in
+            if let offsetKey { choices?.offsets[offsetKey] = x }
+        }
+        .onAppear {
+            if let offsetKey, let x = choices?.offsets[offsetKey], x > 0 { sideways.scrollTo(x: x) }
+        }
+        // Wider than the column and not scrolled to its end: say there is more, since there is no
+        // scroller to. A Bool, so the state changes only when that flips, never per scroll frame.
+        .onScrollGeometryChange(for: Bool.self) { geo in
+            geo.contentSize.width > geo.containerSize.width + 1
+                && geo.visibleRect.maxX < geo.contentSize.width - 1
+        } action: { _, more in
+            if moreToTheRight != more { moreToTheRight = more }
+        }
+        // Over the content, so it costs no layout: a fade into the card's own fill at the cut edge.
+        // Inset 1 pt at the top so the card's border still runs past it, and by the scroller's
+        // thickness at the bottom so it never covers the overlay scroller's end.
+        .overlay(alignment: .trailing) {
+            if moreToTheRight {
+                LinearGradient(colors: [Theme.planCardBackground.opacity(0), Theme.planCardBackground],
+                               startPoint: .leading, endPoint: .trailing)
+                    .frame(width: Self.fadeWidth)
+                    .padding(.top, 1)
+                    .padding(.bottom, OverlayScrollerView.thickness)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
         .accessibilityIdentifier("chat-table-scroll")
         // Floats over the table's corner on a material pill, so it reads over any cell.
@@ -504,11 +1049,18 @@ private struct ChatTableView: View {
                 .background(Rectangle().fill(.regularMaterial))
                 .overlay(Rectangle().stroke(Theme.bubbleBorder))
                 .padding(6)
-                .revealed(when: hovering || copied)
+                .revealed(by: hover, or: copied)
         }
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .contextMenu { Button("Copy Table", action: copy) }
+        .onHover { hover.set($0) }
+        .contextMenu {
+            Button("Copy Table", action: copy)
+            Button("Open in Window") {
+                (chatOpenWindow ?? openWindow)(id: ExpandedMessage.windowID,
+                           value: ExpandedMessage(text: ChatMarkdown.markdown(header: header, rows: rows),
+                                                  cwd: cwd, title: "Table"))
+            }
+        }
     }
 
     private var grid: some View {
@@ -559,6 +1111,36 @@ struct CappedWidth: Layout {
     }
 }
 
+/// "3 tool calls · 1 failed" — a folded run of activity (Show tool calls off). Click opens it
+/// inline; the Activity panel has them all.
+private struct ActivityRunRow: View {
+    let summary: String
+    let open: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                Image(systemName: "wrench.and.screwdriver").font(.system(size: 11))
+                Text(summary).font(.system(size: 12))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Theme.secondaryText)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Capsule().fill(Theme.chipBackground))
+            .fixedSize()
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, 34)
+        .help(open ? "Hide these calls" : "Show these calls")
+        .accessibilityIdentifier("chat-activity-run")
+    }
+}
+
 /// A harness notice (a background task ended): plain muted text, not a bubble — nobody in
 /// the conversation said it.
 private struct NoticeLine: View {
@@ -590,6 +1172,7 @@ struct PromptBubble: View {
     var mentions: [String: Color] = [:]
 
     var body: some View {
+        let _ = PerfCounters.countRowBody()
         HStack {
             Spacer(minLength: 80)
             VStack(alignment: .trailing, spacing: 4) {
@@ -601,7 +1184,7 @@ struct PromptBubble: View {
                         .fill(accentStyle.promptBackground))
                 HStack(spacing: 4) {
                     CopyControl(label: "Copy message", copied: $copied) { ChatClipboard.copy(text) }
-                        .revealed(when: hovering || copied)
+                        .revealed(by: hover, or: copied)
                     Text(meta).font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
                         .help(ChatTime.full(ts))
                 }
@@ -609,10 +1192,10 @@ struct PromptBubble: View {
             }
         }
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        .onHover { hover.set($0) }
     }
 
-    @State private var hovering = false
+    @State private var hover = HoverFlag()
     @State private var copied = false
 
     private var meta: String {
@@ -645,10 +1228,13 @@ struct ReplyView: View {
     }
 
     @Environment(\.openWindow) private var openWindow
-    @State private var hovering = false
+    @Environment(\.chatOpenWindow) private var chatOpenWindow
+    @Environment(\.chatControlsRevealed) private var controlsRevealed
+    @State private var hover = HoverFlag()
     @State private var copied = false
 
     var body: some View {
+        let _ = PerfCounters.countRowBody()
         HStack(alignment: .top, spacing: 10) {
             avatar
             VStack(alignment: .leading, spacing: 3) {
@@ -661,9 +1247,9 @@ struct ReplyView: View {
                     Text(ChatTime.short(ts)).font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
                         .help(ChatTime.full(ts))
                     CopyControl(label: "Copy message", copied: $copied) { ChatClipboard.copy(text) }
-                        .revealed(when: hovering || copied)
+                        .revealed(by: hover, or: copied || controlsRevealed)
                     Button {
-                        openWindow(id: ExpandedMessage.windowID,
+                        (chatOpenWindow ?? openWindow)(id: ExpandedMessage.windowID,
                                    value: ExpandedMessage(text: text, cwd: cwd, title: windowTitle))
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10.5))
@@ -672,7 +1258,7 @@ struct ReplyView: View {
                     .buttonStyle(.plain)
                     .help("Expand — open this message in its own window")
                     .accessibilityIdentifier("message-expand")
-                    .revealed(when: hovering || copied)
+                    .revealed(by: hover, or: copied || controlsRevealed)
                 }
                 .frame(height: 18)
                 ChatMarkdownView(text: text, cwd: cwd, mentions: mentions)
@@ -681,7 +1267,7 @@ struct ReplyView: View {
             Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        .onHover { hover.set($0) }
     }
 }
 
@@ -739,32 +1325,15 @@ private struct WorkingRow: View {
         }
     }
 
-    /// The last tool call in the transcript — the hover detail, never a message.
+    /// The last tool call in the transcript — the hover detail, never a message. Found when the
+    /// conversation is read (`Conversation.lastToolAction`), not on every draw.
     private var currentAction: String {
-        let turns = model.sessions.conversations[session.id]?.turns ?? []
-        for turn in turns.reversed() {
-            if case let .tool(_, name, params, _, _) = turn {
-                return params.isEmpty ? name : "\(name) · \(params)"
-            }
-        }
-        return "Working"
+        model.sessions.conversations[session.id]?.lastToolAction ?? "Working"
     }
 
     private func elapsed(at now: Date) -> String? {
         guard let since, let start = ChatTime.date(since) else { return nil }
         return GroupWorkingWords.elapsedLabel(Int(now.timeIntervalSince(start)))
-    }
-}
-
-struct PulseDot: View {
-    @State private var dim = false
-
-    var body: some View {
-        Circle().fill(Theme.busyAmber).frame(width: 8, height: 8)
-            .opacity(dim ? 0.35 : 1)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) { dim = true }
-            }
     }
 }
 
@@ -774,7 +1343,6 @@ struct PulseDot: View {
 /// as the next prompt, and that prompt closes the card. Shared with the group window, which
 /// shows a member's question with this same card.
 struct AskCard: View {
-    @Environment(\.accentStyle) private var accentStyle
     let questions: [AskQuestion]
     /// The answers, one per question (multi-select joined with ", ").
     let onSubmit: ([String]) -> Void
@@ -782,19 +1350,29 @@ struct AskCard: View {
     /// name row, which already has the avatar column.
     var leading: CGFloat = 34
 
-    @State private var picks: [Set<Int>] = []
-    @State private var other: [String] = []
+    @State private var draft: AskDraft
+    /// In a Chat row, the draft is also kept by item (`ChatRowChoices.askDrafts`): the table reuses
+    /// a row's view once it scrolls away, and the card comes back with what was picked and typed.
+    @Environment(\.chatRowChoices) private var choices
+    @Environment(\.chatItemID) private var chatItemID
+
+    init(questions: [AskQuestion], onSubmit: @escaping ([String]) -> Void, leading: CGFloat = 34) {
+        self.questions = questions
+        self.onSubmit = onSubmit
+        self.leading = leading
+        _draft = State(initialValue: AskDraft(questions: questions))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             CardHeader(title: questions.count > 1 ? "\(questions.count) questions" : "Question")
             VStack(alignment: .leading, spacing: 16) {
-                ForEach(questions.indices, id: \.self) { q in question(q) }
+                ForEach(questions.indices, id: \.self) { AskQuestionView(draft: $draft, index: $0) }
                 HStack {
                     Spacer()
-                    Button("Submit answers") { submit() }
+                    Button("Submit answers") { onSubmit(draft.answers) }
                         .buttonStyle(.accentProminent)
-                        .disabled(!complete)
+                        .disabled(!draft.isComplete)
                         .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityIdentifier("ask-submit")
                 }
@@ -805,17 +1383,24 @@ struct AskCard: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.bubbleBorder))
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .padding(.leading, leading)
-        .onAppear {
-            if picks.count != questions.count {
-                picks = Array(repeating: [], count: questions.count)
-                other = Array(repeating: "", count: questions.count)
-            }
-        }
         .accessibilityIdentifier("ask-card")
+        .onAppear {
+            if let chatItemID, let kept = choices?.askDrafts[chatItemID], kept.questions == questions { draft = kept }
+        }
+        .onChange(of: draft) { if let chatItemID { choices?.askDrafts[chatItemID] = draft } }
     }
+}
 
-    @ViewBuilder private func question(_ q: Int) -> some View {
-        let question = questions[q]
+/// One question of an `AskCard`: header chip, text, its options and the Other field, all
+/// reading and writing the shared `AskDraft` so the card and the overlay stay in step.
+struct AskQuestionView: View {
+    @Environment(\.accentStyle) private var accentStyle
+    @Binding var draft: AskDraft
+    let index: Int
+
+    var body: some View {
+        let q = index
+        let question = draft.questions[q]
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 if !question.header.isEmpty {
@@ -840,15 +1425,16 @@ struct AskCard: View {
             ForEach(question.options.indices, id: \.self) { o in
                 option(q, o, question.options[o], multi: question.multiSelect)
             }
-            TextField("Other — type your own answer", text: binding(q))
+            TextField("Other — type your own answer",
+                      text: Binding(get: { draft.otherText(q) }, set: { draft.setOther(q, $0) }))
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 13))
         }
     }
 
     private func option(_ q: Int, _ o: Int, _ option: AskOption, multi: Bool) -> some View {
-        let selected = q < picks.count && picks[q].contains(o)
-        return Button { toggle(q, o, multi: multi) } label: {
+        let selected = draft.isPicked(q, o)
+        return Button { draft.toggle(q, o) } label: {
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: multi ? (selected ? "checkmark.square.fill" : "square")
                                         : (selected ? "largecircle.fill.circle" : "circle"))
@@ -878,38 +1464,21 @@ struct AskCard: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func binding(_ q: Int) -> Binding<String> {
-        Binding(get: { q < other.count ? other[q] : "" },
-                set: { value in
-                    guard q < other.count else { return }
-                    other[q] = value
-                    if !value.isEmpty, !questions[q].multiSelect { picks[q].removeAll() }
-                })
-    }
+/// The inline place of a question the overlay is asking: one line, not a second form.
+private struct AskPendingRow: View {
+    let count: Int
 
-    private func toggle(_ q: Int, _ o: Int, multi: Bool) {
-        guard q < picks.count else { return }
-        if multi {
-            if picks[q].contains(o) { picks[q].remove(o) } else { picks[q].insert(o) }
-        } else {
-            picks[q] = [o]
-            other[q] = ""
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Theme.attention).frame(width: 6, height: 6)
+            Text("\(count) questions — answering above the composer")
+                .foregroundStyle(Theme.secondaryText)
         }
-    }
-
-    private func answer(_ q: Int) -> String {
-        guard q < picks.count else { return "" }
-        var labels = picks[q].sorted().map { questions[q].options[$0].label }
-        let typed = other[q].trimmingCharacters(in: .whitespacesAndNewlines)
-        if !typed.isEmpty { labels.append(typed) }
-        return labels.joined(separator: ", ")
-    }
-
-    private var complete: Bool { questions.indices.allSatisfy { !answer($0).isEmpty } }
-
-    private func submit() {
-        onSubmit(questions.indices.map(answer))
+        .font(.system(size: 11.5))
+        .padding(.leading, 34)
+        .accessibilityIdentifier("ask-pending")
     }
 }
 
@@ -918,6 +1487,7 @@ struct AskCard: View {
 /// the question.
 struct AskSummary: View {
     let questions: [AskQuestion]
+    var answers: [String]? = nil
     var leading: CGFloat = 34
 
     var body: some View {
@@ -946,6 +1516,13 @@ struct AskSummary: View {
                     }
                     if let detail = q.detail, !detail.isEmpty {
                         Text(detail)
+                            .foregroundStyle(Theme.secondaryText)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    // The recorded answer (a ledger `.answered`), when the card was answered here.
+                    if let answers, answers.count == questions.count {
+                        Text("→ " + (answers[i].isEmpty ? "(no answer)" : answers[i]))
                             .foregroundStyle(Theme.secondaryText)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1015,6 +1592,8 @@ struct ChatComposer: View {
     @EnvironmentObject var model: AppModel
     let session: AgentSession
     let isWorking: Bool
+    /// A question overlay is up: Return must not send under it (⌘Return belongs to the overlay).
+    var overlayAskOpen = false
     /// Called after a send — the chat scrolls to the bottom to show it.
     var onSend: () -> Void = {}
     /// Probe only: the composer starts with this text (e.g. "/" to open the command menu).
@@ -1111,6 +1690,7 @@ struct ChatComposer: View {
                     .onKeyPress(.return, phases: .down) { press in
                         if menuRowCount > 0 { acceptMenu(); return .handled }
                         if fileMenuLoading { return .handled }
+                        if overlayAskOpen, press.modifiers.contains(.command) { return .handled }
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
                         send()
                         return .handled
@@ -1344,9 +1924,9 @@ struct ComposerSendButton: View {
 enum ChatTime {
     static func date(_ iso: String) -> Date? { ChatHistory.date(iso) }
 
-    static func short(_ iso: String) -> String { ChatHistory.timeLabel(iso) }
+    static func short(_ iso: String) -> String { ChatTextCache.label(iso, full: false) }
 
-    static func full(_ iso: String) -> String { ChatHistory.fullLabel(iso) }
+    static func full(_ iso: String) -> String { ChatTextCache.label(iso, full: true) }
 }
 
 /// "Today" / "Yesterday" / "Monday, September 21" — above the first message of each day, so a

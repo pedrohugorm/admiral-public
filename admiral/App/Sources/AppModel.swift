@@ -37,14 +37,23 @@ final class AppModel: ObservableObject {
     @Published var showSchedules = false {
         didSet { if oldValue && !showSchedules { refreshScheduleOverviews() } }
     }
-    /// The sidebar Schedules row's line, refreshed on the tick (a per-view timer is rebuilt with
-    /// the sidebar every second and never fires).
+    /// The sidebar Schedules row's line, refreshed on the tick every 5 s.
     @Published private(set) var scheduleOverviews: [SchedulerService.Overview] = []
+    /// The instant the schedule views draw their countdowns from — the sidebar line and the
+    /// Schedules sheet's rows read this, never `Date()`, so it is their only clock. It moves only
+    /// when a countdown would read differently (`SchedulerService.needsRedraw`): an idle app
+    /// republishes once a minute at most, not on every refresh.
+    @Published private(set) var scheduleDrawnAt = Date()
     private var scheduleOverviewsAt = Date.distantPast
 
     func refreshScheduleOverviews() {
-        scheduleOverviews = scheduler.overview()
-        scheduleOverviewsAt = Date()
+        let fresh = scheduler.overview()
+        let now = Date()
+        scheduleOverviewsAt = now
+        guard SchedulerService.needsRedraw(shown: scheduleOverviews, drawnAt: scheduleDrawnAt,
+                                           fresh: fresh, now: now) else { return }
+        scheduleOverviews = fresh
+        scheduleDrawnAt = now
     }
     /// Whether this instance runs the schedules (the probe reports it).
     var holdsSchedules: Bool { schedulerLock != nil }
@@ -200,6 +209,62 @@ final class AppModel: ObservableObject {
             || ProcessInfo.processInfo.arguments.contains("-uiTestPanelOpen") {
         didSet { UserDefaults.standard.set(showTouchedReposPanel, forKey: "admiral.showFootprintPanel") }
     }
+    /// The right-side Activity panel: the selected tab's tool calls and hook notices
+    /// (`ChatActivity`). Persisted like Footprint; toggled from the toolbar / ⇧⌘A.
+    @Published var showActivityPanel: Bool = UserDefaults.standard.bool(forKey: "admiral.showActivityPanel") {
+        didSet {
+            UserDefaults.standard.set(showActivityPanel, forKey: "admiral.showActivityPanel")
+            if showActivityPanel, let id = sessions.selectedID { sessions.refreshActivity(id) }
+        }
+    }
+    /// Settings → Chat: tool calls and hook notices in the conversation (on), or folded into one
+    /// row per run with the full list in Activity (off). Profile-aware, unlike `@AppStorage`.
+    @Published var showToolCallsInChat = true {
+        didSet { chatDefaults.set(showToolCallsInChat, forKey: ChatRows.showToolCallsKey) }
+    }
+    /// Settings → Chat "Usage" (`ChatUsageSettings`).
+    @Published var showContextReadout = true {
+        didSet { chatDefaults.set(showContextReadout, forKey: ChatUsageSettings.contextReadoutKey) }
+    }
+    @Published var showCompactWarning = true {
+        didSet { chatDefaults.set(showCompactWarning, forKey: ChatUsageSettings.compactWarningKey) }
+    }
+    @Published var compactWarnPercent = 15 {
+        didSet { chatDefaults.set(compactWarnPercent, forKey: ChatUsageSettings.compactWarnPercentKey) }
+    }
+    @Published var turnTokensMode = ChatUsageSettings.TurnTokensMode.collapsed {
+        didSet { chatDefaults.set(turnTokensMode.rawValue, forKey: ChatUsageSettings.turnTokensKey) }
+    }
+
+    /// The status bar's usage pills for a tab: an ACP tab's agent's pushed reading, else the
+    /// polled one for the tab's Claude profile (`UsageService`, nil for tabs that bill no plan).
+    func usageReading(for session: AgentSession) -> ProfileUsage? {
+        if case let .acp(agentName) = session.backend { return sessions.agentUsage[agentName] }
+        return usage.reading(for: session)
+    }
+
+    /// The near-compact percent Settings → Chat asks for; nil while that warning is off.
+    var contextWarnPercent: Int? { showCompactWarning ? compactWarnPercent : nil }
+
+    /// What a tab's context shows everywhere (`ContextUsage.Display`): the status bar chip, the
+    /// sidebar mark and both tooltips. Whether the tab is running is decided here, once. Nil when the
+    /// tab has no reading.
+    func contextDisplay(for session: AgentSession, now: Date = Date()) -> ContextUsage.Display? {
+        session.contextUsage?.display(
+            now: now, compactedAt: session.lastCompactionAt, running: session.status != .shell,
+            runner: session.backend.isACP ? .agent : .claude, warnPercent: contextWarnPercent,
+            formatTime: { ContextUsage.timeLabel($0, now: now) })
+    }
+
+    /// A tab's context hover (`ContextUsage.hoverText`); nil when the tab has no reading.
+    func contextHover(for session: AgentSession) -> String? { contextDisplay(for: session)?.hover }
+
+    /// The status bar's context chip for a tab; nil hides it (no reading, or Settings → Chat
+    /// "Show context in the status bar" off).
+    func contextChip(for session: AgentSession) -> ContextUsage.Display? {
+        showContextReadout ? contextDisplay(for: session) : nil
+    }
+    private let chatDefaults: UserDefaults
     private var touchedPRFetch: [String: Date] = [:]   // repoRoot → last fetch
     private var touchedPRBranch: [String: String] = [:]  // repoRoot → branch-set signature last fetched for
     private var touchedPRInFlight: Set<String> = []
@@ -247,8 +312,8 @@ final class AppModel: ObservableObject {
     /// Hold ⌘ alone ~0.5 s: the sidebar's first nine rows show the ⌘ number that selects them
     /// (`CommandHoldMonitor`, `SidebarOrder.shortcutNumber`). Never persisted.
     @Published var showsItemNumbers = false
-    /// Settings → Appearance: the sidebar on the left (default) or the right, with Footprint
-    /// on the other side (`WindowLayout`). Profile-aware, so a probe can flip it.
+    /// Settings → Appearance: the sidebar on the left (default) or the right, with Footprint and
+    /// Activity on the other side (`WindowLayout`). Profile-aware, so a probe can flip it.
     @Published var sidebarPosition: SidebarPosition = .left {
         didSet { appearanceDefaults.set(sidebarPosition.rawValue, forKey: SidebarPosition.key) }
     }
@@ -764,7 +829,7 @@ final class AppModel: ObservableObject {
     /// `--session-id` ⇒ no transcript/hooks). Still gets a persistent id and restores on
     /// relaunch via OpenSessionsStore. Spawned via the manager's `executablePath`
     /// (`/bin/zsh`), so only the args differ from claude.
-    private let bashAgentType = AgentType(
+    let bashAgentType = AgentType(
         id: "bash", displayName: "Bash", executableName: "zsh",
         defaultArgs: ["-il"], symbolName: "terminal"
     )
@@ -822,22 +887,30 @@ final class AppModel: ObservableObject {
     /// `-probeAgentsUI <dir>`: Settings → Agents and ACP tabs drawn into PNGs from a fixture,
     /// dark and light, no agent (see `AgentsProbe.swift`).
     private let probeAgentsUI: String?
-    /// `-probeChromeUI <dir>`: hold-⌘ numbers, accents and Settings → Appearance drawn into PNGs
-    /// from a fixture, dark and light, plus the real ⌘ monitor fed synthetic events (see `ChromeProbe.swift`).
-    private let probeChromeUI: String?
     /// `-probeProfilesUI <dir>`: Settings → Profiles and the profile pill drawn into PNGs from a
     /// fixture, no claude (see `ProfilesProbe.swift`).
     private let probeProfilesUI: String?
+    /// `-probeChromeUI <dir>`: hold-⌘ numbers, accents and Settings → Appearance drawn into PNGs
+    /// from a fixture, dark and light, plus the real ⌘ monitor fed synthetic events (see `ChromeProbe.swift`).
+    private let probeChromeUI: String?
+    /// `-probeRunsUI <dir>`: the Schedules sheet with an agent schedule, and the Chat's background
+    /// strip and its popover for a PTY and an ACP tab, drawn into PNGs from a fixture, dark and
+    /// light (see `RunsProbe.swift`).
+    private let probeRunsUI: String?
     /// `-probeChatSelection <dir>`: an agent reply's paragraph, list, code and table text
     /// drag-selected in the real window, and still selected after refreshes (see `SelectionProbe.swift`).
     private let probeChatSelection: String?
+    /// `-probeChatScroll <dir>`: frame pacing while the Chat view scrolls a fixture transcript,
+    /// idle and with busy tabs (see `ChatScrollProbe.swift`).
+    private let probeChatScroll: String?
     private var timer: Timer?
     /// Optional isolation profile (from `ADMIRAL_PROFILE` / `-admiralProfile`). When set, the
     /// tab list and per-tab data (open-sessions restore, appearance, footprint) live in a
     /// separate UserDefaults suite, and the bridge socket gets its own path — so a dev/test
     /// instance starts with no tabs and never touches the default instance's tabs. nil = the
     /// normal shared instance, byte-identical to before.
-    private let profile: String?
+    /// Internal so a probe can require a resolved profile (a junk `ADMIRAL_PROFILE` resolves to none).
+    let profile: String?
     /// This instance's bridge socket path (profile-aware). Used both to serve the bridge and,
     /// exported as `ADMIRAL_SOCKET`, to point each session's injected relay at the right
     /// instance. Read by Settings → Bridge & API for display.
@@ -848,6 +921,38 @@ final class AppModel: ObservableObject {
     /// reopened (the app stays alive), and re-running the restore loop would duplicate sessions.
     private var started = false
     private var bag = Set<AnyCancellable>()
+
+    /// The session manager's changes, passed on to the views at most ten times a second
+    /// (`PublishThrottle`): with many tabs streaming the manager changes dozens of times a second,
+    /// and each forwarded change re-laid out the whole window's SwiftUI root on the main thread a
+    /// scroll needs. What the reader does goes at once (`handlingInput`, and a tab picked, opened,
+    /// closed or moved), so a click or a key never waits and an animation it starts keeps its
+    /// transaction.
+    lazy var managerForward = PublishThrottle(
+        interval: 0.1, now: { ProcessInfo.processInfo.systemUptime },
+        schedule: { delay, run in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: run) },
+        send: { [weak self] in self?.objectWillChange.send() })
+
+    /// The main thread is dispatching the reader's own key or click right now: set by a local event
+    /// monitor as the event arrives (`watchInput`), cleared on the next turn of the loop once it has
+    /// been handled. `NSApp.currentEvent` would not do: it is the last event dequeued and stays set,
+    /// so for a while after every keystroke all changes counted as the reader's.
+    /// An accessibility press has no event: its changes wait for the throttle (at most 0.1 s).
+    nonisolated(unsafe) static var handlingInput = false
+    private var inputMonitor: Any?
+
+    private func watchInput() {
+        guard inputMonitor == nil else { return }
+        let input: NSEvent.EventTypeMask = [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp, .rightMouseDown,
+                                            .rightMouseUp, .otherMouseDown, .otherMouseUp, .leftMouseDragged]
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: input) { event in
+            if !Self.handlingInput {
+                Self.handlingInput = true
+                DispatchQueue.main.async { Self.handlingInput = false }
+            }
+            return event
+        }
+    }
 
     init() {
         let args = ProcessInfo.processInfo.arguments
@@ -883,9 +988,11 @@ final class AppModel: ObservableObject {
         self.probeFullScreen = argValue("-probeFullScreen")
         self.probeGroupsUI = argValue("-probeGroupsUI")
         self.probeAgentsUI = argValue("-probeAgentsUI")
+        self.probeRunsUI = argValue("-probeRunsUI")
         self.probeChromeUI = argValue("-probeChromeUI")
         self.probeProfilesUI = argValue("-probeProfilesUI")
         self.probeChatSelection = argValue("-probeChatSelection")
+        self.probeChatScroll = argValue("-probeChatScroll")
         let testHome = argValue("-uiTestClaudeHome").map { URL(fileURLWithPath: $0) }
         // Isolation profile: `ADMIRAL_PROFILE` env (primary — a dev instance is launched by
         // direct-exec with the var set) or `-admiralProfile <slug>`. When set, the tab stores
@@ -902,8 +1009,14 @@ final class AppModel: ObservableObject {
             timeout: OperatorTokenStore.steadyTimeout)
         let storeDefaults: UserDefaults = self.profile
             .flatMap { UserDefaults(suiteName: "com.pedro.admiral.\($0)") } ?? .standard
+        self.chatDefaults = storeDefaults
+        _showContextReadout = Published(initialValue: ChatUsageSettings.contextReadout(in: storeDefaults))
+        _showCompactWarning = Published(initialValue: ChatUsageSettings.compactWarning(in: storeDefaults))
+        _compactWarnPercent = Published(initialValue: ChatUsageSettings.compactWarnPercent(in: storeDefaults))
+        _turnTokensMode = Published(initialValue: ChatUsageSettings.turnTokens(in: storeDefaults))
         self.appearanceDefaults = storeDefaults
         // Initial values, not assignments: the didSet would store the default for a user who never chose.
+        _showToolCallsInChat = Published(initialValue: ChatRows.showToolCalls(in: storeDefaults))
         _sidebarPosition = Published(initialValue: SidebarPosition.stored(in: storeDefaults))
         _accentChoice = Published(initialValue: AccentChoice.stored(in: storeDefaults))
         _chatFullWidth = Published(initialValue: ChatFullWidth.stored(in: storeDefaults))
@@ -1056,7 +1169,8 @@ final class AppModel: ObservableObject {
         manager.providerCatalog = { CCSwitchCatalog.load(bookmark: launchStore.load().ccSwitchBookmark) }
         let scheduler = SchedulerService(store: ScheduleStore(base: manager.supportDir), backend: manager,
                                          runConfig: TabRun.Config(turnTimeout: 60 * 60),
-                                         providers: { [weak manager] in manager?.providerCatalog() ?? [] })
+                                         providers: { [weak manager] in manager?.providerCatalog() ?? [] },
+                                         agents: { acpAgentStore.load() })
         scheduler.profiles = { [weak manager] in manager?.claudeProfileStore?.all() ?? [] }
         self.scheduler = scheduler
         bridge.scheduler = scheduler
@@ -1075,9 +1189,24 @@ final class AppModel: ObservableObject {
 
         // SwiftUI does NOT propagate a nested ObservableObject's changes to observers of
         // the parent, so forward the SessionManager's change notifications. Without this,
-        // mutating `sessions` never redraws the views.
+        // mutating `sessions` never redraws the views. Through `managerForward`, at most ten
+        // times a second, except at once for what the reader did (see there).
+        watchInput()
         manager.objectWillChange
-            .sink { [weak self] in self?.objectWillChange.send() }
+            .sink { [weak self] in self?.managerForward.changed(immediate: Self.handlingInput) }
+            .store(in: &bag)
+        // Picking a tab, a tab opening or closing, or the tabs reordered (a live drag in the sidebar,
+        // an animated move) redraws at once whoever caused it.
+        manager.$selectedID
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in self?.managerForward.changed(immediate: true) }
+            .store(in: &bag)
+        manager.$sessions
+            .map { $0.map(\.id) }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.managerForward.changed(immediate: true) }
             .store(in: &bag)
         // The Dock icon carries the number of badged tabs, unless Settings hide the badge.
         manager.$sessions
@@ -1112,7 +1241,12 @@ final class AppModel: ObservableObject {
         manager.$selectedID
             .dropFirst()
             .removeDuplicates()
-            .sink { [weak self] _ in self?.selectedGroupID = nil }
+            .sink { [weak self] id in
+                self?.selectedGroupID = nil
+                // A Claude tab's context chip comes from its transcript, read on the tick for the
+                // selected tab only: read it now, so the chip does not arrive a tick late.
+                if let id { self?.sessions.refreshBackgroundWork(id) }
+            }
             .store(in: &bag)
         wireGroups()
     }
@@ -1535,18 +1669,28 @@ final class AppModel: ObservableObject {
             runAgentsUIProbe(dir: dir)
             return
         }
+        if let dir = probeProfilesUI {
+            runProfilesUIProbe(dir: dir)
+            return
+        }
         // Chrome UI probe: same place — fixture tabs with no process, no bridge, no restore.
         if let dir = probeChromeUI {
             runChromeUIProbe(dir: dir)
             return
         }
-        if let dir = probeProfilesUI {
-            runProfilesUIProbe(dir: dir)
+        // Runs UI probe: same place — fixture schedules and tabs with no process, no agent, no restore.
+        if let dir = probeRunsUI {
+            runRunsUIProbe(dir: dir)
             return
         }
         // Chat selection probe: same place — one fixture ACP tab, no agent, no restore.
         if let dir = probeChatSelection {
             runChatSelectionProbe(dir: dir)
+            return
+        }
+        // Chat scroll probe: same place — fixture ACP tabs, no agent, no restore.
+        if let dir = probeChatScroll {
+            runChatScrollProbe(dir: dir)
             return
         }
 
@@ -2002,16 +2146,19 @@ final class AppModel: ObservableObject {
         sessions.answerAsk(session.id, questions: questions, answers: answers)
     }
 
+    /// The question overlay's Cancel: dismiss the open question without answering.
+    func cancelAsk(_ session: AgentSession) { sessions.cancelAsk(session.id) }
+
     func interrupt(_ session: AgentSession) { sessions.interrupt(session.id) }
 
     /// What a click on a chat link does, for the tab's Chat and an expanded message alike: a
     /// file opens through `openChatFile`, a web link goes to the system, anything else is dropped.
-    var chatOpenURL: OpenURLAction {
-        OpenURLAction { [weak self] url in
-            guard url.isFileURL else { return TerminalLink.isWebURL(url) ? .systemAction : .discarded }
-            self?.openChatFile(url)
-            return .handled
-        }
+    /// Made once: handed to the Chat view's environment on every evaluation of its body, a fresh
+    /// action each time changed the environment under every message.
+    lazy var chatOpenURL = OpenURLAction { [weak self] url in
+        guard url.isFileURL else { return TerminalLink.isWebURL(url) ? .systemAction : .discarded }
+        self?.openChatFile(url)
+        return .handled
     }
 
     /// A file path clicked in the chat. `#L52` (the line the message named) is honoured by
@@ -2035,7 +2182,7 @@ final class AppModel: ObservableObject {
         sessions.allowPermission(session.id)
     }
 
-    private func tick() {
+    func tick() {
         sessions.refreshStatuses()
         if scratchAutoClose { sessions.reapIdleScratchTabs() }
         sessions.sleepIdleTabs()
@@ -2065,6 +2212,8 @@ final class AppModel: ObservableObject {
         if let id = sessions.selectedID { sessions.refreshConversation(id) }
         if let id = sessions.selectedID {
             sessions.refreshChat(id)
+            sessions.refreshBackgroundWork(id)       // subagents / background commands; prunes lingering rows
+            if showActivityPanel, selectedGroup == nil { sessions.refreshActivity(id) }
             sessions.refreshGitBranch(for: id)       // branch can change mid-session (e.g. a new PR branch)
             sessions.backfillTouchedRepos(for: id)   // one-time seed from the existing transcript
             sessions.refreshTouchedRepos(for: id)

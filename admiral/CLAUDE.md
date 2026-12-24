@@ -123,7 +123,11 @@ open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/bu
   --args -probeSheets <dir>       # Schedules + Settings close from their Close button and from Esc on a real window, then PNGs
 open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
   --args -probeAgentsUI <dir>     # Settings → Agents (This Mac/Elsewhere, starting options, rename/delete blocked, API warning),
-                                  # ACP tabs, composer (chips, / menu, hint, @ list), tool cards + live output; fixtures to PNGs, dark+light, no agent
+                                  # ACP tabs, composer (chips, / menu, hint, @ list), tool cards + live output, folded tool calls, Activity,
+                                  # the question overlay, wide tables, an expanded message, Settings → Chat (incl. Usage), the status
+                                  # bar's context chip (ring normal/near/compacted/agent gone, a Claude tab's, icon alone at 426 pt)
+                                  # and its hover texts, the compact glyph, per-turn tokens (ACP, and a Claude tab's from its
+                                  # transcript); fixtures to PNGs, dark+light, no agent
 open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
   --args -probeProfilesUI <dir>   # Settings → Profiles (folder restriction on/off/empty) + the profile pill; fixtures to PNGs, no claude, no ~/.claude-*
                                   # also the "!" and zZ badges, the asleep panel, Settings → Sessions' sleep hours, and a live sleep → Awake
@@ -136,10 +140,31 @@ open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/bu
                                   # workspace_* tool texts, and a real commission under a profile trusting the folder in that profile's
                                   # .claude.json only (an untrusted workspace writes nothing)
 open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
+  --args -probeRunsUI <dir>       # agent schedule in the Schedules sheet, background strip + popover (PTY and ACP), dark+light
+open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
   --args -probeChromeUI <dir>     # hold-⌘ numbers (pixels + the real monitor), accents, prominent-button labels, Appearance; dark+light
 open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> App/build/Build/Products/Debug/Admiral.app \
   --args -probeChatSelection <dir> # drag-select a reply's paragraph/list/code/table cell, in Chat and Expand, through refreshes
                                   # (needs the focus: a drag while another app is in front is SKIP → INCONCLUSIVE, exit 2)
+open -n -W --env ADMIRAL_SUPPORT_DIR=<tmp> --env ADMIRAL_PROFILE=<unique> --env ADMIRAL_SCROLL_FIXTURE=<mirror.jsonl> \
+  App/build/Build/Products/Debug/Admiral.app --args -probeChatScroll <dir> -uiTestClaudeHome <empty dir>
+                                  # frame pacing while Chat scrolls a fixture up through its pages and back, idle and busy
+                                  # (comet rings + pulse), each with Show tool calls on and folded (ADMIRAL_SCROLL_TOOLCALLS=
+                                  # on|off for one); realistic (24 tabs, two streaming) and the page seam (up to a page, back
+                                  # and forth, bottom, back up: page loads, drops, first measures; the table's rows
+                                  # created/reused/measured and height notes), before and after the
+                                  # accessibility tree is live (+ax); measured; then asserted (folded): the place holds through ticks and a new
+                                  # item, paging keeps it, Jump to latest lands (twice), a taller composer keeps a reader at
+                                  # the bottom there (one scrolled up stays put), tables/code blocks scroll on an overlay
+                                  # scroller (the chat keeps the system style; overlay-scroller.png mid-scroll).
+                                  # ADMIRAL_SCROLL_ONLY=assert runs the asserting phase alone (~1 min); =wheel the realistic
+                                  # scenarios alone, driven by synthetic trackpad events handed to the chat's scroll view
+                                  # (phases + momentum; UNVERIFIED — trust it only when its passes show live scrolls > 0
+                                  # and points scrolled; ADMIRAL_SCROLL_DRIVE=wheel drives any run that way). Probe tabs
+                                  # carry option chips. Each pass: root layouts/s, publishes/s by source (manager fields,
+                                  # goals, usage, the forward throttle's sent/folded), the chat's fitting-size asks.
+                                  # scroll.json/.txt + PNGs; exit 1 = FAIL,
+                                  # 2 = INCONCLUSIVE (window not key — keep it in front; the fixture is real content: never commit it)
 ```
 
 `WorkspacesUITests` drives the same flows on the real window (add/rename/untrust/remove, Other folder
@@ -252,7 +277,10 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   Python daemon registered globally in `~/.claude/settings.json`, so it covers every session
   rather than only the ones Admiral launched. Admiral injects a settings file carrying only the
   events its **own** features need, each with no other delivery path: `PostToolUse` (the
-  touched-repos log), `Stop` (the structured-output tripwire that drives
+  touched-repos log: file writes, and git-writing shell commands — PTY Bash, ACP `execute`,
+  and the transcript seed alike, real repos only, each starting from the shell's running
+  directory, since a `cd` lasts across calls; `TouchTargets`/`ShellTouch`), `Stop` (the
+  structured-output tripwire that drives
   `set_structured_output` — one file holding a **slot per `ArmType`** (`api`/`watchdog`/`goals`),
   each with its own schema and budget; a Stop block carries one reason, so the
   highest-priority armed slot wins the turn and only its blocks move; then, if nothing is
@@ -341,7 +369,8 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   the first poll lands, and through failures before any read, so a plan without usage data or a
   flaky first poll never draws "Usage unavailable". After a read, a failure shows unknown (a
   401/403 tooltip says the sign-in expired: claude renews the token only while it runs), and a
-  reading over 30 min old is unknown, never an old level. Shells, ACP and custom-model tabs bill no plan (`billsClaudePlan`). Test and probe
+  reading over 30 min old is unknown, never an old level. Shells and custom-model tabs bill no plan (`billsClaudePlan`); an ACP tab
+  shows its agent's pushed reading instead (`SessionManager.agentUsage`). Test and probe
   launches (`-uiTestClaudeHome`, a test executable, an isolated `ADMIRAL_SUPPORT_DIR`) read no real
   login (`UsagePoller.readsRealLogins`); `ADMIRAL_USAGE_LIVE=1` opts an isolated dev build back in.
 - **Status bar stays one line** — `StatusBarRow` (a `Layout`) fits the bar with `StatusBarFit`
@@ -367,7 +396,47 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   swaps, the status bar stays). Its timeline (`ChatHistory`) merges two sources. **The
   transcript** supplies the conversation: every prompt, every agent message (mid-turn
   narration as well as the answer), and notices for hook feedback, API errors, slash
-  commands and their output, interrupts, compactions, and task notifications. **The chat
+  commands and their output, interrupts, compactions, and task notifications. On a Claude
+  (PTY) tab it also gives each turn's tokens: at each `system`/`turn_duration` line a `.usage`
+  row sums the turn's assistant messages since its prompt, once per `message.id`, grouped by
+  `message.model` (`ClaudeTranscriptUsage.Turn`); a turn whose prompt is not in the read makes
+  none, never a partial sum. Its context (the status bar chip, in Chat and terminal view alike) is
+  the last main-thread request's `input + cache read + cache creation` with size unknown (a dashed
+  ring with no fill, no compact warning), read by the tick's `TranscriptBackgroundFolder` from the
+  appended bytes (`refreshBackgroundWork`, selected tab, and once more on selection). A side-model
+  request (another model under 10% of the last reading, `ClaudeTranscriptUsage.replaces`) is not a
+  reading, unless the next one is on that model too (`ContextTracker`: a `/model` switch). Subagent lines (`isSidechain`) never count. Hook feedback
+  and an ACP agent's hook notices (claude-agent-acp's informational `agent_message_chunk`,
+  mirrored as an `attachment` line marked `admiralNotice`, `ChatHistory.noticeField`; never
+  merged into the reply or the Stop text) are `ChatItem.hook`: activity, like tool calls.
+  Settings → Chat "Show tool calls in the conversation" (default on, profile-aware
+  `admiral.chat.showToolCalls`, decided only in `ChatRows`) folds each run into one "n tool
+  calls" row. The **Activity** panel (⇧⌘A, beside Footprint, tabs only) lists every call in the
+  transcript with status, duration and output, plus every hook notice, for PTY and ACP tabs alike
+  (`ChatActivity` via `SessionManager.activity`, read only while open and when the transcript
+  changed). On an ACP tab with AIR a subagent is one synthetic `Agent` call there (and a Chat tool
+  card), which the mirror writes from `subagent_spawned` / `subagent_state_update`; the subagent's
+  own calls are not in the mirror, so not in Activity or Chat — they are its background row's
+  activity, gone when the row goes. A question with several parts opens the one-at-a-time overlay (`AskOverlay`,
+  `AskDraft.usesOverlay`). Cancel replies `cancel` to the oldest ACP elicitation, or closes a
+  PTY card without typing. Answers are recorded on the card through a ledger `.answered`
+  written **before** the driver call. The **background strip** above the
+  composer (`BackgroundStrip`) lists the tab's subagents and background commands from
+  `AgentSession.backgroundWork`: a PTY tab's from its transcript (`TranscriptBackgroundFolder`:
+  first read the last 4 MB, then appended bytes, reset on shrink/replace; `refreshBackgroundWork`
+  on the tick), an ACP tab's from claude-agent-acp's `_meta.claudeCode` (`AcpUpdate.claudeTool`,
+  `AcpBackgroundTracker`), plus the AIR lifecycle updates Admiral asks for at initialize:
+  `subagent_*` / `async_task_*` start and end rows, and a subagent's own session id carries its
+  calls (`onChildUpdate` → `applyChild`: its activity and the tab's `lastActivityAt`, so the idle
+  reaper keeps a scratch tab while it works; never the mirror or timeline; its edits and git writes
+  still reach PostToolUse through `onChildToolCall`, never a turn hook; a `session/load` replay's
+  child updates are dropped).
+  It shows only what was reported: tokens at a PTY subagent's end, never on ACP; an ACP
+  background task's end is never inferred (the wake turn's `runId` names no task), so without
+  AIR those rows say "started … ago". Every running ACP row, AIR's included, can be dismissed
+  (`BackgroundItem.dismissable`, `BackgroundWork.canDismiss`, `backgroundDismissed`). Ended rows
+  linger 8 s (`BackgroundWork`, `needsClock`). A row opens its activity
+  (`SessionManager.backgroundActivity`). **The chat
   ledger**, `<base>/chat/<session_id>.jsonl`, adds only what the transcript can't say:
   AskUserQuestion-mirror questions, permission prompts, and which prompts Admiral typed. Its
   Stop replies are recorded but never shown, because the transcript holds them too (a test
@@ -376,20 +445,48 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   from the transcript's tail **by bytes** with exact line ids (`ChatHistory+Tail.swift`; a
   per-path line-count cache, dropped when the file moves), and only when a `ChatStamp`
   (transcript, ledger, anchor) changed since the last read; the timeline sorts on dates parsed
-  once per event. Older pages load on scroll-up. Once history is paged in, the live window is
+  once per event. The column is an **AppKit table** (`ChatListView`, App): a single-column
+  `NSTableView` with views only for the rows on screen, reused as the reader scrolls, each cell an
+  `NSHostingView` holding the row's own SwiftUI view (so rows look and act as before; a cell gets
+  the Chat view's environment handed down, `ChatListRender`, since a hosting view inherits none).
+  Its rows are flat, from Core (`ChatList.rows`: header, empty state, day dividers, timeline rows,
+  an opened run's items, Working, the bottom margin; the 18/4 pt spacing is each row's `gap`), and a
+  change is inserts/removals/reloads by id (`ChatList.diff`), never a reload of the list. Heights are
+  measured once per row content and column width + row options (`ChatListHeights`), offscreen at the
+  column's width: rows near the view at once, the rest a few ms per turn of the loop; until then a
+  row stands at an estimate (or its old height), and a cell whose content changes size inside itself
+  (a tool card opened) reports it. The reader's place is kept by anchor (`ChatList.Anchor`: the rows in
+  view, nearest the middle first, with their offsets, put back on the first still shown after any
+  change — a page prepended, a row measured; on a prepend the estimated rows above it are measured
+  first); a
+  reader at the bottom (within 40 pt) stays there through every change, the viewport's own included.
+  No hover while a scroll gesture runs (`ChatListScrolling`; opened again at a click in the chat,
+  before it is dispatched, and after half a second without movement). Through a width change (a
+  live resize, the sidebar sliding) the heights are kept and the cells on screen report theirs; the
+  heights' key moves once the width holds for 0.3 s or the live resize ends. **Unverified:**
+  VoiceOver reading and Tab focus moving across cells (each a hosting view of its own) have had no
+  manual pass yet. An open question card's draft lives in
+  `ChatRowChoices.askDrafts`, beside the other row choices (a tool card opened, a full diff, turn
+  tokens, a table's offset), so a reused cell comes back as it was. A selection inside a row is lost
+  once the row scrolls off and its cell is reused. `ADMIRAL_CHAT_TABLE=off` brings back the old
+  SwiftUI column: an eager stack whose rows far from the reader are clear spacers of their measured
+  height (`ChatWindow`, `WindowedRow`, `ChatTimeline.alwaysDrawn`; `ADMIRAL_CHAT_WINDOWING=off`
+  draws every row there) with its own prepend restore. Older pages load on scroll-up. Once history is paged in, the live window is
   **anchored** (`setChatAnchor`) to the loaded history so no message falls between them, and
-  `ChatHistory.merged(history:live:)` joins the two; when the reader is back at the bottom
-  `ChatHistory.shouldDropHistory` drops the paged-in history and the newest page is read
-  again. **Clear Chat** (⌘K) hides this tab's conversation without touching the agent: a
+  `ChatHistory.merged(history:live:)` joins the two; once the reader has been back at the bottom
+  for 15 s `ChatHistory.shouldDropHistory` drops the paged-in history and the newest page is read
+  again (heights stay known, so a page paged in again needs no re-measure; the older page is read
+  1.5 screens before the top, `ChatList.nearTop`). **Clear Chat** (⌘K) hides this tab's conversation without touching the agent: a
   ledger `cleared` event, and Chat cuts at the later of it and the mirror's `/clear` marker.
-  A message, once shown, never changes. A code span that is exactly an http(s) URL is a link
-  (`ChatLinks.codeSpanURL`), wide tables scroll sideways (cells wrap at 360 pt; cells, like all
-  agent text, are selectable — `-probeChatSelection`), and any agent message expands into its own
-  window (`ExpandedMessage`). Settings → Appearance "Use the full window width"
-  (`ChatFullWidth`, `admiral.chat.fullWidth`, environment `\.chatFullWidth`) lifts the
-  reading-column cap. An ACP elicitation's `message` is always the question (asked once, even for
-  a multi-field form); each field's description sits under it, and an answered card shows the
-  whole question. The composer **types** into the PTY (`SessionManager.sendTyped`): it never uses a
+  A message, once shown, never changes. A code span that is exactly an http(s) URL is a link (`ChatLinks.codeSpanURL`),
+  wide tables and code blocks scroll sideways on an overlay scroller whatever the system's style
+  (`overlayHorizontalScroller`: no layout space, so no late height change), a wide table fading
+  at its cut edge (cells wrap at 360 pt; cells, like all agent text, are selectable —
+  `-probeChatSelection`), and any agent message expands into its own window (`ExpandedMessage`).
+  Settings → Appearance "Use the full window width" (`ChatFullWidth`, `admiral.chat.fullWidth`,
+  environment `\.chatFullWidth`) lifts the reading-column cap. An ACP elicitation's `message` is always the
+  question (asked once, even for a multi-field form); each field's description sits under it,
+  and an answered card shows the whole question. The composer **types** into the PTY (`SessionManager.sendTyped`): it never uses a
   bracketed paste, because claude wraps a paste in `<pasted_content>` and treats it as
   untrusted, and newlines go as LF (Ctrl+J). `\`+CR left a literal backslash in longer
   messages. An unsent message is kept per tab (`ComposerDrafts` on `AppModel`, in memory, not
@@ -409,8 +506,18 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   index pointing at each run's claude session — what a run did is that session. Missed fires run
   once, late; a run still going makes the next skip. Only the instance holding
   `schedules/.lock` (`SchedulerLock`) runs them. Driven by the `schedule_*` bridge tools and the
-  Schedules sheet. The sidebar row's line comes from `AppModel.scheduleOverviews`, refreshed on the
-  app tick (5 s) and when the sheet closes — never a per-view timer.
+  Schedules sheet. A schedule runs on Claude Code or on a configured ACP agent, kept by **id**
+  (`Schedule.agentID`), so a rename keeps it; Settings → Agents refuses to delete an agent a
+  schedule names. Each run's target is one `ScheduleRunTarget`, decided in `SchedulerService.start`:
+  claude with `--model`/`--effort`/custom model, or an agent (`commissionACP`, its starting
+  options; none of claude's flags). An agent schedule's folder is the agent's path, checked on the
+  Mac only for a This Mac agent; a schema run on an agent needs the session bridge. The run line
+  records `agent`; its transcript is then the mirror, not claude's, decided once in
+  `SchedulerService.transcriptPath(of:…)`. `schedule_set` takes `agent`; ACP tabs may call
+  `schedule_*`, but may only set/run/delete schedules on **their own** agent (the same-agent rule,
+  as for the bridge's ACP commission); list/history are unrestricted, PTY callers choose freely.
+  The sidebar row's line comes from `AppModel.scheduleOverviews`, refreshed on the app tick (5 s)
+  and when the sheet closes — never a per-view timer.
 - **ACP agents** — Settings → Agents (`AcpAgentStore`, `admiral.acpAgents.v1`) lists agents
   reached over the Agent Client Protocol: a launch command (`npx -y <agent-package>@<version>`,
   or one that enters another environment first) and **where it runs** (`AcpWorkspace`, "Runs
@@ -432,7 +539,32 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   **mirror** at `<base>/acp/<sid>.jsonl` (traffic log beside it, `<sid>.log`, bearer masked);
   Chat, TabRun and the Anthropic endpoint read that like any transcript. A `usage_update`
   carrying `cost` (`queryFinished`) flushes the mirror, so a turn the agent started itself
-  shows. A tool result there
+  shows.
+  Every `usage_update` is also `AcpUpdate.usage`: the tab's `contextUsage`, stamped `asOf` on arrival
+  (a replay's has none: `.distantPast`, and its hover says no "as of"). The same numbers publish
+  again only once the stored time is a minute old (`SessionManager.contextIsCurrent`). A completed
+  `compaction_update` stamps `lastCompactionAt` (a replay's never). The status bar shows it as a **context chip** among the left chips, after the checklist
+  (`StatusBarFit.Role.context`: whole or its icon alone, never a cut number): a ring filled to
+  used/size and `230k / 1M`; ring and text amber, and the ring heavier, when ≤ Settings → Chat's %
+  of the window is left (`ContextUsage.warns`: never for a reading older than the last compaction,
+  never for a stopped tab), dimmed (`Theme.staleText`) once the agent has stopped. Chip, sidebar
+  mark and hover all read one `ContextUsage.Display` (`AppModel.contextDisplay`, where "running"
+  is decided once), so they cannot disagree. The percent and the rest are only in its hover
+  (`ContextUsage.hoverText`, also its accessibility label and the sidebar's tooltip; times via
+  `ContextUsage.timeLabel`; "compacted 13:05" for 10 min after a compaction, "the agent isn't
+  running" / "claude isn't running" once it is gone). The sidebar marks near-compact tabs with the
+  same ring, small and amber (`CompactGlyph`, `ChatUsageSettings`). And, when the agent passes on a rate-limit event, its weekly window
+  (`AcpRateLimit.weekly`, 0–1 on the wire) as `SessionManager.agentUsage[agentName]`, which the
+  status bar's usage pills show on every tab on that agent (`AppModel.usageReading(for:)`; a replay's
+  reading is ignored). The agent passes a reading on only when Claude Code emits a rate-limit event,
+  which can be rare, and nothing re-polls it, so the pills **hide** once it is stale
+  (`UsageMonitor.staleAfter`) — unlike a profile's, which goes unknown. Each prompt result's `_meta.quota`
+  becomes a mirror line
+  (`ChatHistory.turnUsageField`) that Chat shows under the reply (`ChatItem.usage`; Off in
+  Settings → Chat drops it in `ChatRows`). Its totals are the **sum of the turn's per-model rows**
+  (`_meta.quota.model_usage`, per turn); `token_count` is only the last query's context, so it is the
+  fallback when there are no rows. A Claude (PTY) tab gets both from its own transcript (below).
+  A tool result there
   carries a claude-shaped `toolUseResult` (an edit's `filePath/oldString/newString/type`, a
   command's `stdout`). A `/command` prompt (`AcpSlashCommand`) goes out bare — no goals
   reminder, never as a steer — and is mirrored as claude writes one, so Chat shows it as a
@@ -443,7 +575,7 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   menu (`FileMentionPicker` over `SessionManager.acpFiles` — `git ls-files -z` through the tab's
   runner, cached 30 s), whose picks go out as `resource_link` blocks beside the typed text. So
   are **tool cards** (`ChatItem.tool`): a row per call that opens on its output (last lines,
-  bounded) or its diff (`LineDiff`); a PTY tab's Chat never shows them. A running command's
+  bounded) or its diff (`LineDiff`); a PTY tab's Chat never shows them (its calls are in Activity). A running command's
   output streams into `AgentSession.acpLiveOutput` (last 8 KB, published once per window) and
   its tail shows under Working…. A tab is found by its agent's **name**, so rename and delete
   are refused while a tab is open on it.
@@ -469,7 +601,9 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   not a subclass. (Diagnosed: not the launch/focus/accessibility — works in iTerm2,
   whose emulator negotiates the protocol.)
 - **UI** — `AppModel` wires it all and forwards the `SessionManager`'s `ObservableObject`
-  changes; `RootView` (titlebar header + sidebar + detail), `SidebarView`, `DetailView`.
+  changes — through `managerForward` (`PublishThrottle`, Core): at most ten a second, except at
+  once for a tab picked, opened or closed and for the reader's own key or click (`handlingInput`),
+  since each forwarded change re-lays out the window's whole SwiftUI root; `RootView` (titlebar header + sidebar + detail), `SidebarView`, `DetailView`.
   `Theme` centralizes colors (one `surface` color for header/sidebar/content/terminal so
   the blacks match; dark = Warp `#181818`).
   Holding ⌘ alone ~0.5 s shows the ⌘1–⌘9 numbers: `CommandHold` (Core) is the state machine,
@@ -498,6 +632,8 @@ exactly what `commission` injected, then remove it. Use a scratch dir under your
   `CommandPalette.commands` so it shows in the ⌘/ palette (which doubles as the shortcuts
   cheat sheet). Forgetting the palette row is an easy miss.
 - When you change `SessionManager`/stores, add a fast unit test (they're ~ms).
+- A new background-work field: add it to `BackgroundItem` and to BOTH producers
+  (`TranscriptBackgroundFolder`, `AcpBackgroundTracker`).
 - New governance rule = a new Python rule in `hookd` (`src/hookd/hooks/rules/`), not
   anything in this repo. Assert the **exact** message string in its test; it is shown in the
   Claude Code UI.

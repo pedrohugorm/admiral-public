@@ -472,34 +472,21 @@ struct SessionRow: View {
     private var key: UUID { model.memberKey(for: session) }
 
     var body: some View {
-        ItemButton(
-            icon: {
-                // While busy a comet orbits the avatar. Unseen work shows as a badge on it in the
-                // rail (where the trailing slot is hidden); expanded rows show the dot there.
-                Avatar(session: session, size: SidebarMetrics.icon)
-                    .overlay { if session.status == .busy { CometRing(size: SidebarMetrics.icon + 7) } }
-                    .overlay(alignment: .topTrailing) {
-                        if session.hasUnseenWork && collapsed { UnseenWorkDot(badge: true).offset(x: 2, y: -2) }
-                    }
-            },
-            name: session.displayTitle, collapsed: collapsed, selected: selected,
-            onSelect: onSelect, onEditIcon: { editing = true },
-            number: number,
-            trailing: {
-                // An ACP tab names its agent here — the provider badge's slot — so a tab in a
-                // container never reads as one on this Mac.
-                if case let .acp(agentName) = session.backend { AgentBadge(name: agentName) }
-                if let sid = session.claudeSessionID,
-                   model.watchdog.phase(forSession: sid) != .disarmed {
-                    Image(systemName: "binoculars.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(Theme.secondaryText)
-                        .help("Watchdog armed — right-click to disable")
-                }
-                if session.hasUnseenWork { UnseenWorkDot(badge: false) }
-            }
+        // The row's look is an equatable view of plain values: this view observes the model (its
+        // menu and editor act on it, and read it as they open), so it runs on every change of any
+        // tab — but the drawn row below re-renders only when what it shows changed.
+        SessionRowContent(
+            session: session, collapsed: collapsed, selected: selected, number: number,
+            watchdogArmed: session.claudeSessionID.map {
+                model.watchdog.phase(forSession: $0) != .disarmed
+            } ?? false,
+            compact: model.contextDisplay(for: session).flatMap { $0.warns ? $0 : nil },
+            hover: model.contextHover(for: session).map {
+                "\(session.displayTitle)\n\($0)"
+            } ?? session.displayTitle,
+            onSelect: onSelect, onEditIcon: { editing = true }
         )
-        .help(session.displayTitle)
+        .equatable()
         .popover(isPresented: $editing, arrowEdge: model.windowLayout.sidebarPopoverEdge) {
             AvatarEditorPopover(
                 initialName: session.customName ?? session.displayTitle,
@@ -573,6 +560,60 @@ struct SessionRow: View {
                 }
             }
         }
+    }
+}
+
+/// What a tab's sidebar row draws, as plain values (`SessionRow` derives them from the model), so it
+/// re-renders only when one of them changes. The actions are left out of `==`: they are new closures
+/// on every evaluation of the parent and do not change what is drawn.
+struct SessionRowContent: View, Equatable {
+    let session: AgentSession
+    let collapsed: Bool
+    let selected: Bool
+    let number: Int?
+    let watchdogArmed: Bool
+    /// The near-compact context ring, when the tab warns.
+    let compact: ContextUsage.Display?
+    let hover: String
+    let onSelect: () -> Void
+    let onEditIcon: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session == rhs.session && lhs.collapsed == rhs.collapsed && lhs.selected == rhs.selected
+            && lhs.number == rhs.number && lhs.watchdogArmed == rhs.watchdogArmed
+            && lhs.compact == rhs.compact && lhs.hover == rhs.hover
+    }
+
+    var body: some View {
+        let _ = PerfCounters.countSidebarRowBody()
+        ItemButton(
+            icon: {
+                // While busy a comet orbits the avatar. Unseen work shows as a badge on it in the
+                // rail (where the trailing slot is hidden); expanded rows show the dot there.
+                Avatar(session: session, size: SidebarMetrics.icon)
+                    .overlay { if session.status == .busy { CometRing(size: SidebarMetrics.icon + 7) } }
+                    .overlay(alignment: .topTrailing) {
+                        if session.hasUnseenWork && collapsed { UnseenWorkDot(badge: true).offset(x: 2, y: -2) }
+                    }
+            },
+            name: session.displayTitle, collapsed: collapsed, selected: selected,
+            onSelect: onSelect, onEditIcon: onEditIcon,
+            number: number,
+            trailing: {
+                // An ACP tab names its agent here — the provider badge's slot — so a tab in a
+                // container never reads as one on this Mac.
+                if case let .acp(agentName) = session.backend { AgentBadge(name: agentName) }
+                if watchdogArmed {
+                    Image(systemName: "binoculars.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(Theme.secondaryText)
+                        .help("Watchdog armed — right-click to disable")
+                }
+                if let compact { CompactGlyph(display: compact) }
+                if session.hasUnseenWork { UnseenWorkDot(badge: false) }
+            }
+        )
+        .help(hover)
     }
 }
 
@@ -724,8 +765,8 @@ private struct SchedulesRow: View {
     @Environment(\.accentStyle) private var accentStyle
     @EnvironmentObject var model: AppModel
     let collapsed: Bool
-    /// Read from the model, which refreshes it on its own tick: a timer held by this view is
-    /// rebuilt with the sidebar every second and never fires.
+    /// Read from the model, which refreshes it on its own tick and republishes when a countdown
+    /// would move (`AppModel.scheduleDrawnAt`), so this view holds no clock of its own.
     private var overviews: [SchedulerService.Overview] { model.scheduleOverviews }
 
     private var needsAttention: Bool { overviews.contains(where: \.needsAttention) }
@@ -742,7 +783,7 @@ private struct SchedulesRow: View {
                 if !collapsed {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Schedules").font(.system(size: 13))
-                        if let line = SchedulerService.sidebarLine(overviews, now: Date()) {
+                        if let line = SchedulerService.sidebarLine(overviews, now: model.scheduleDrawnAt) {
                             HStack(spacing: 0) {
                                 Text(line.lead).lineLimit(1).truncationMode(.tail)
                                 if let countdown = line.countdown { Text(" · " + countdown).fixedSize() }
