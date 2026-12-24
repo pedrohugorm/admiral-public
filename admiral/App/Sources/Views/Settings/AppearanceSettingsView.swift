@@ -22,7 +22,7 @@ struct AppearanceSettingsView: View {
                     .accessibilityIdentifier("settings-theme-picker")
                 }
                 SettingsCard("Sidebar position",
-                             "Right puts the sidebar on the right; Footprint then opens on the left.") {
+                             "Right puts the sidebar on the right; Footprint and Activity then open on the left.") {
                     Picker("", selection: $model.sidebarPosition) {
                         Text("Left").tag(SidebarPosition.left)
                         Text("Right").tag(SidebarPosition.right)

@@ -17,7 +17,7 @@ public enum SidebarPosition: String, CaseIterable, Sendable {
 /// once from the sidebar position, so `RootView`, its toolbar, the palette and the sidebar's
 /// popovers never re-ask which side the sidebar is on.
 public struct WindowLayout: Equatable, Sendable {
-    public enum Pane: String, Hashable, Sendable { case sidebar, detail, footprint }
+    public enum Pane: String, Hashable, Sendable { case sidebar, detail, activity, footprint }
     public enum Side: Equatable, Sendable { case left, right }
 
     public let sidebarSide: Side
@@ -26,9 +26,11 @@ public struct WindowLayout: Equatable, Sendable {
         sidebarSide = position == .left ? .left : .right
     }
 
-    /// Left to right. Footprint sits opposite the sidebar, at the outer edge; hidden, it is left out.
-    public func panes(footprint: Bool) -> [Pane] {
+    /// Left to right. Footprint sits opposite the sidebar, at the outer edge, and Activity between
+    /// it and the detail; a hidden pane is left out.
+    public func panes(footprint: Bool, activity: Bool = false) -> [Pane] {
         var leftToRight: [Pane] = [.sidebar, .detail]
+        if activity { leftToRight.append(.activity) }
         if footprint { leftToRight.append(.footprint) }
         return sidebarSide == .left ? leftToRight : leftToRight.reversed()
     }

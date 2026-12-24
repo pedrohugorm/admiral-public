@@ -496,10 +496,13 @@ struct SessionRow: View {
                         .foregroundStyle(Theme.secondaryText)
                         .help("Watchdog armed — right-click to disable")
                 }
+                if let display = model.contextDisplay(for: session), display.warns {
+                    CompactGlyph(display: display)
+                }
                 if session.hasUnseenWork { UnseenWorkDot(badge: false) }
             }
         )
-        .help(session.displayTitle)
+        .help(model.contextHover(for: session).map { "\(session.displayTitle)\n\($0)" } ?? session.displayTitle)
         .popover(isPresented: $editing, arrowEdge: model.windowLayout.sidebarPopoverEdge) {
             AvatarEditorPopover(
                 initialName: session.customName ?? session.displayTitle,
