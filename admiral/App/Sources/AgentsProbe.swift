@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Vision
 import AdmiralCore
 
 /// `-probeAgentsUI <dir>`: the ACP UI drawn into PNGs from a fixture, dark and light, with no
@@ -189,6 +190,12 @@ extension AppModel {
                                                     inspect: inspect)
                 check("\(name) drawn\(dark ? "" : " (light)")", ok, file)
             }
+            await self.drawChatSurface(check: check) { name, view, size, dark, inspect in
+                let file = name + (dark ? "" : "-light") + ".png"
+                let ok = await self.renderOffscreen(view, size: size, dark: dark, to: dir + "/" + file,
+                                                    inspect: inspect)
+                check("\(name) drawn\(dark ? "" : " (light)")", ok, file)
+            }
             finish()
         }
     }
@@ -232,12 +239,13 @@ extension AppModel {
     static func accessibilityIdentifiers(_ root: NSView) -> Set<String> {
         var out: Set<String> = []
         var stack: [Any] = [root]
-        var visited = 0
-        while let element = stack.popLast(), visited < 20_000 {
-            visited += 1
+        var seen: Set<ObjectIdentifier> = []
+        while let element = stack.popLast() {
+            if let object = element as? AnyObject, !seen.insert(ObjectIdentifier(object)).inserted { continue }
             guard let node = element as? NSAccessibilityProtocol else { continue }
             if let id = node.accessibilityIdentifier(), !id.isEmpty { out.insert(id) }
             stack.append(contentsOf: node.accessibilityChildren() ?? [])
+            if let view = element as? NSView { stack.append(contentsOf: view.subviews) }
         }
         return out
     }
@@ -411,6 +419,164 @@ extension AppModel {
               tail.replacingOccurrences(of: "\n", with: " | "))
         check("the chat view is drawn (control)", toolIDs.contains("chat-input"),
               toolIDs.sorted().joined(separator: ", "))
+    }
+
+    /// Folded tool calls, the Activity panel, the question overlay, a wide table, an expanded
+    /// message and Settings → Chat, with their checks.
+    func drawChatSurface(check: (String, Bool, String) -> Void, draw: ProbeDraw) async {
+        let base = sessions.supportDir
+        let sid = UUID().uuidString.lowercased()
+        var tab = AgentSession(
+            callsign: "tidy-orders", agentType: .acp(agentName: "Probe agent"), cwd: "/path/to/project",
+            claudeSessionID: sid, transcriptPath: TranscriptMirror.url(base: base, session: sid).path,
+            status: .idle, avatarColorHex: "#4C8DFF", avatarSymbol: "laptopcomputer")
+        tab.backend = .acp(agentName: "Probe agent")
+        tab.acpSessionID = "acp-tidy-orders"
+        tab.acpCapabilities = Self.probeRecord(fork: true, list: true, git: true)
+        let message = [
+            "Here is what to look at:", "",
+            "| What to look at | URL | What you should see |", "|---|---|---|",
+            "| Order detail | `http://localhost:3000/orders/1042/details?tab=history&view=full` "
+                + "| A **\"Shipped\"** pill under the order number, next to the carrier name |",
+            "| Returns | `http://localhost:3000/orders/1042/returns?status=open&sort=newest` "
+                + "| One open return with its label link and refund status |",
+        ].joined(separator: "\n")
+        let mirror = TranscriptMirror(
+            url: TranscriptMirror.url(base: base, session: sid), sessionID: sid, cwd: "/path/to/project")
+        mirror.userPrompt("Check the orders page and list what to look at.")
+        mirror.apply(.toolCall(id: "t1", title: "npm test -- orders", kind: "execute", status: "pending",
+                               rawInput: .object(["command": .string("npm test -- orders")]), locations: []))
+        mirror.apply(.toolCallUpdate(id: "t1", status: nil, content: nil, locations: [],
+                                     items: [.terminal(id: "t1")]))
+        mirror.apply(.terminalOutput(toolCallID: "t1", data: "Tests: 8 passed, 8 total"))
+        mirror.apply(.toolCallUpdate(id: "t1", status: "completed", content: nil, locations: []))
+        mirror.apply(.informational(text: "PreToolUse:Bash says: tests run with --maxWorkers=4", level: "notice"))
+        mirror.apply(.toolCall(id: "t2", title: "Read src/orders/page.tsx", kind: "read", status: "pending",
+                               rawInput: .object(["file_path": .string("src/orders/page.tsx")]), locations: []))
+        mirror.apply(.toolCallUpdate(id: "t2", status: "completed", content: nil, locations: []))
+        mirror.apply(.agentMessage(message))
+        mirror.endTurn()
+        let questions = [
+            AskQuestion(question: "Which environment?", header: "Target", options: [
+                AskOption(label: "Staging"), AskOption(label: "Production")]),
+            AskQuestion(question: "Run migrations?", header: "Migrations", options: [
+                AskOption(label: "Yes"), AskOption(label: "No")]),
+            AskQuestion(question: "Anything else?", header: "Notes", options: []),
+        ]
+        ChatLedger.append(
+            ChatEvent(ts: SessionManager.acpChatTimestamp(), kind: .ask, questions: questions),
+            base: base, session: sid)
+        sessions.register(tab, handle: nil)
+        sessions.refreshChat(tab.id)
+        sessions.refreshActivity(tab.id)
+        selectTerminal(tab.id)
+        for _ in 0..<40 {
+            if sessions.chats[tab.id]?.openAsk != nil, sessions.activity[tab.id]?.count == 3 { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let savedShow = showToolCallsInChat
+        defer { showToolCallsInChat = savedShow }
+        // Everything drawn is kept per mode, so a dark-only or light-only regression fails.
+        var foldedText: [Bool: String] = [:], wideText: [Bool: String] = [:]
+        var step2Text: [Bool: String] = [:], settingsText: [Bool: String] = [:]
+        var wide: [Bool: Set<String>] = [:], panel: [Bool: Set<String>] = [:]
+        var plainBitmap: [Bool: NSBitmapImageRep] = [:], hoverBitmap: [Bool: NSBitmapImageRep] = [:]
+        var advanced = AskDraft(questions: questions)
+        advanced.toggle(0, 0)
+        advanced.next()
+        for dark in [true, false] {
+            showToolCallsInChat = false
+            await draw("chat-tools-folded", AnyView(DetailView()), NSSize(width: 900, height: 900), dark) {
+                foldedText[dark] = Self.drawnText($0)
+            }
+            await draw("chat-tools-run-open",
+                       AnyView(DetailView().environment(\.chatActivityRunsStartExpanded, true)),
+                       NSSize(width: 900, height: 900), dark) { _ in }
+            showToolCallsInChat = true
+            await draw("chat-wide-table", AnyView(DetailView()), NSSize(width: 900, height: 900), dark) {
+                wide[dark] = Self.accessibilityIdentifiers($0)
+                wideText[dark] = Self.drawnText($0)
+                plainBitmap[dark] = Self.bitmap($0)
+            }
+            await draw("chat-reply-controls",
+                       AnyView(DetailView().environment(\.chatControlsRevealed, true)),
+                       NSSize(width: 900, height: 900), dark) { hoverBitmap[dark] = Self.bitmap($0) }
+            await draw("activity-panel", AnyView(ActivityPanel()), NSSize(width: 320, height: 700), dark) {
+                panel[dark] = Self.accessibilityIdentifiers($0)
+            }
+            let overlay = AskOverlay(questions: questions, startDraft: advanced, onSubmit: { _ in }, onCancel: {})
+                .frame(width: 820, height: 460).background(Theme.surface)
+            await draw("ask-overlay-step2", AnyView(overlay), NSSize(width: 820, height: 460), dark) {
+                step2Text[dark] = Self.drawnText($0)
+            }
+            let expanded = ExpandedMessageView(
+                message: ExpandedMessage(text: message, cwd: "/path/to/project", title: "tidy-orders"))
+            await draw("message-expanded", AnyView(expanded), NSSize(width: 820, height: 640), dark) { _ in }
+            await draw("settings-chat", AnyView(SettingsWindow(section: .chat)),
+                       NSSize(width: 860, height: 600), dark) { settingsText[dark] = Self.drawnText($0) }
+        }
+
+        let items = sessions.chats[tab.id]?.items ?? []
+        check("the hook notice is a hook item",
+              items.contains { if case let .hook(_, text, _) = $0 { text.hasPrefix("PreToolUse:Bash says:") }
+                  else { false } }
+                && !items.contains { if case let .reply(_, text, _) = $0 { text.contains("says:") } else { false } },
+              "\(items.count) items")
+        let runs = ChatRows.build(items, showActivity: false).compactMap { row -> [ChatItem]? in
+            if case let .activity(_, run) = row { return run } else { return nil }
+        }
+        check("tool calls fold into one row",
+              runs.count == 1 && runs.first.map(ChatRows.summary) == "2 tool calls · 1 hook notice",
+              runs.map(ChatRows.summary).joined(separator: " / "))
+        /// One check per mode, the mode in the name.
+        func eachMode(_ name: String, _ test: (Bool) -> (Bool, String)) {
+            for dark in [true, false] {
+                let (ok, detail) = test(dark)
+                check(dark ? name : name + " (light)", ok, detail)
+            }
+        }
+        func flat(_ text: String?) -> String { (text ?? "").replacingOccurrences(of: "\n", with: " | ") }
+        // The folded row is a SwiftUI button (not in the offscreen accessibility tree): read its label.
+        eachMode("the folded row is drawn") {
+            ((foldedText[$0] ?? "").contains("2 tool calls"), flat(foldedText[$0]))
+        }
+        let ids = (sessions.activity[tab.id] ?? []).map(\.id)
+        check("activity lists calls and the notice, newest first",
+              ids.count == 3 && ids[0] == "t2" && ids[2] == "t1" && ids[1].hasPrefix("hook-"),
+              ids.joined(separator: ", "))
+        eachMode("the activity panel is drawn with the notice") {
+            let found = panel[$0] ?? []
+            return (found.isSuperset(of: ["activity-panel", "activity-hook"]), found.sorted().joined(separator: " "))
+        }
+        eachMode("the overlay is up for three questions") {
+            let text = wideText[$0] ?? ""
+            let asked = text.components(separatedBy: "Which environment?").count - 1
+            return (AskDraft.usesOverlay(questions) && (wide[$0] ?? []).contains("ask-overlay")
+                        && text.contains("3 questions") && text.contains("Question 1 of 3") && asked == 1,
+                    "question drawn \(asked)x | " + (wide[$0] ?? []).sorted().joined(separator: " "))
+        }
+        eachMode("step 2 shows Back and Next") {
+            let text = step2Text[$0] ?? ""
+            return (["Question 2 of 3", "Back", "Next", "Cancel"].allSatisfy(text.contains)
+                        && !text.contains("Submit"), flat(text))
+        }
+        let linked = ChatText.attributed("`http://localhost:3000/orders/1042`", cwd: "/path/to/project",
+                                        accent: AccentStyle(choice: .violet))
+            .runs.compactMap(\.link)
+        check("a code-span URL is a link", linked == [URL(string: "http://localhost:3000/orders/1042")!],
+              linked.map(\.absoluteString).joined(separator: ", "))
+        eachMode("the table scrolls") { ((wide[$0] ?? []).contains("chat-table-scroll"), "chat-table-scroll") }
+        // Copy and Expand show on hover only. Revealing them changes the pixels of two separate
+        // marks in one row of controls (one mark would be Copy alone).
+        eachMode("replies offer Expand") {
+            let bands = Self.changedMarks(plainBitmap[$0], hoverBitmap[$0])
+            let shown = bands.map(String.init(describing:)) ?? "n/a"
+            return (bands?.contains(2) == true, "marks per changed control row: \(shown)")
+        }
+        eachMode("Settings → Chat has its switch") {
+            ((settingsText[$0] ?? "").contains("Show tool calls in the conversation"), flat(settingsText[$0]))
+        }
     }
 
     /// A record as a tab would hold it once `initialize` and the probes answered.

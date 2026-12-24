@@ -20,6 +20,9 @@ public enum ChatHistory {
     public static let pageSize = 30
     /// The transcript field that marks a user line as the clear marker, and what Chat shows for it.
     public static let clearedField = "admiralCleared"
+    /// The field marking a transcript line as an ACP agent's informational notice (the mirror
+    /// writes it as an `attachment`, which no other reader takes for a message).
+    public static let noticeField = "admiralNotice"
     public static let clearedNotice = "Conversation cleared"
     /// What Chat shows for the user's own Clear Chat (a ledger `.cleared`).
     public static let chatClearedNotice = "Chat cleared"
@@ -153,7 +156,7 @@ public enum ChatHistory {
                 events[i].source = tagged.source
             }
         }
-        events += ledger.filter { [.ask, .needs, .resolved].contains($0.kind) }
+        events += ledger.filter { [.ask, .needs, .resolved, .answered].contains($0.kind) }
         // Each date parsed once, not per comparison (that was most of a live refresh's cost).
         // A missing or unparseable time sorts first; ties keep their order.
         let dated: [(offset: Int, at: Date, event: ChatEvent)] = events.enumerated().map { offset, event in
@@ -199,20 +202,26 @@ public enum ChatHistory {
         /// Each open tool call's event, by its tool_use id, for its result to complete.
         var openTools: [String: Int] = [:]
         for (offset, line) in lines.enumerated() {
-            guard line.contains(#""type":"user""#) || line.contains(#""type":"assistant""#),
+            guard line.contains(#""type":"user""#) || line.contains(#""type":"assistant""#)
+                    || line.contains("\"\(noticeField)\""),
                   let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
                   obj["isSidechain"] as? Bool != true,
-                  let ts = obj["timestamp"] as? String,
-                  let message = obj["message"] as? [String: Any] else { continue }
+                  let ts = obj["timestamp"] as? String else { continue }
             let id = -(firstLine + offset)
+            if let notice = agentNotice(obj, ts: ts, id: id) {
+                events.append(notice)
+                continue
+            }
+            guard let message = obj["message"] as? [String: Any] else { continue }
             if let event = event(from: obj, message: message, ts: ts, id: id) { events.append(event) }
             guard tools, let blocks = message["content"] as? [[String: Any]] else { continue }
             for block in blocks {
                 switch block["type"] as? String {
                 case "tool_use":
-                    // The tool_use LINE's id: unique only because the ACP mirror writes one
-                    // tool_use per line and no text with it. A claude transcript can do both, so
-                    // a caller passing `tools: true` for one would need ids of its own.
+                    // The tool_use LINE's id: unique only because the ACP mirror writes one tool_use per
+                    // line and no text with it. A claude transcript can do both, so a caller passing
+                    // `tools: true` for one would need ids of its own. Activity keys calls by
+                    // `ChatTool.id` instead, so it reads a claude transcript with `tools: true` safely.
                     guard let tool = openedTool(block) else { continue }
                     openTools[tool.id] = events.count
                     events.append(ChatEvent(ts: ts, kind: .tool, id: id, tool: tool))
@@ -221,6 +230,7 @@ public enum ChatHistory {
                           let index = openTools.removeValue(forKey: callID) else { continue }
                     events[index].tool?.status = block["is_error"] as? Bool == true ? .failed : .completed
                     events[index].tool?.detail = toolDetail(result: block, toolUseResult: obj["toolUseResult"])
+                    events[index].tool?.endedTS = ts
                 default:
                     continue
                 }
@@ -298,7 +308,7 @@ public enum ChatHistory {
         if obj["isMeta"] as? Bool == true {
             // Meta lines are the harness talking to the model. Hook feedback is the one worth
             // seeing: it is why a turn went on after the agent tried to stop.
-            return hookFeedback(text).map(notice)
+            return hookFeedback(text).map { ChatEvent(ts: ts, kind: .hook, text: $0, id: id) }
         }
         if text.hasPrefix("<command-name>") { return slashCommand(text).map(notice) }
         if text.hasPrefix("<local-command-stdout>") || text.hasPrefix("<local-command-stderr>") {
@@ -342,6 +352,17 @@ public enum ChatHistory {
         guard let name = TaskNotification.tag("command-name", in: text) else { return nil }
         let args = TaskNotification.tag("command-args", in: text) ?? ""
         return args.isEmpty ? name : "\(name) \(args)"
+    }
+
+    /// An ACP agent's informational notice as the mirror writes it (`noticeField`): level
+    /// `notice` is a hook speaking (`.hook`), any other level the harness (`.notice`). Nil for
+    /// every other line.
+    static func agentNotice(_ obj: [String: Any], ts: String, id: Int) -> ChatEvent? {
+        guard obj[noticeField] as? Bool == true, let attachment = obj["attachment"] as? [String: Any],
+              let text = (attachment["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        let isHook = (attachment["level"] as? String ?? "notice") == "notice"
+        return ChatEvent(ts: ts, kind: isHook ? .hook : .notice, text: text, id: id)
     }
 
     /// The text inside a harness tag like `<local-command-stdout>`, nil when empty.

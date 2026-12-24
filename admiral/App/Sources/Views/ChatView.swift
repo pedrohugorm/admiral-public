@@ -4,9 +4,9 @@ import UniformTypeIdentifiers
 import AdmiralCore
 
 /// The Chat rendering of a claude session: what you asked, what the agent said when it
-/// stopped, and the moments it needs you. Thinking never appears, nor do a PTY tab's tool
-/// calls (an ACP tab shows each as a `ToolCard`); while the agent works there is one
-/// "Working…" row, whose tooltip names its current action.
+/// stopped, and the moments it needs you. Thinking never appears; tool calls and hook notices
+/// show inline, or fold into one row per run when Settings → Chat says so (`ChatRows`); while
+/// the agent works there is one "Working…" row, whose tooltip names its current action.
 ///
 /// It only renders the ledger (`SessionManager.chats`) and types into the same PTY the
 /// Terminal view shows — it keeps no conversation state of its own, which is what keeps the
@@ -18,6 +18,8 @@ struct ChatView: View {
 
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var isAtBottom = true
+    @State private var expandedRuns: Set<Int> = []
+    @Environment(\.chatActivityRunsStartExpanded) private var runsStartExpanded
 
     /// Older items paged in above the live window as the reader scrolls up (`ChatHistory`).
     /// Switching tabs frees them (the view is `.id`'d per session), and so does settling back at
@@ -38,7 +40,20 @@ struct ChatView: View {
     @State private var pendingPrepend: (top: CGFloat, height: CGFloat)?
 
     private var chat: ChatTranscript { model.sessions.chats[session.id] ?? .empty }
+    /// The open question the overlay is asking, if any: the one place that decides the overlay is up.
+    private var overlayAsk: (id: Int, questions: [AskQuestion])? {
+        chat.openAsk.flatMap { AskDraft.usesOverlay($0.questions) ? $0 : nil }
+    }
+
     private var isWorking: Bool { session.status == .busy && !chat.isWaiting }
+
+    /// One item, drawn tight against the tool call above it when it continues a run.
+    private func itemView(_ item: ChatItem, followers: Set<Int>) -> some View {
+        ChatItemView(item: item, session: session).equatable()
+            // A run of tool calls reads as one group: each after the first
+            // takes back most of the stack's spacing.
+            .padding(.top, followers.contains(item.id) ? Self.toolRunGap - 18 : 0)
+    }
 
     /// The gap between consecutive tool cards (the list's own spacing is 18).
     private static let toolRunGap: CGFloat = 4
@@ -69,12 +84,24 @@ struct ChatView: View {
                     if items.isEmpty && historyExhausted { emptyState }
                     let dayBreaks = ChatHistory.dayBreaks(items)
                     let toolFollowers = ChatHistory.toolRunFollowers(items, dayBreaks: dayBreaks)
-                    ForEach(items) { item in
-                        if dayBreaks.contains(item.id) { DayDivider(ts: item.ts) }
-                        ChatItemView(item: item, session: session).equatable()
-                            // A run of tool calls reads as one group: each after the first
-                            // takes back most of the stack's spacing.
-                            .padding(.top, toolFollowers.contains(item.id) ? Self.toolRunGap - 18 : 0)
+                    ForEach(
+                        ChatRows.build(items, showActivity: model.showToolCallsInChat, dayBreaks: dayBreaks)
+                    ) { row in
+                        if dayBreaks.contains(row.id) { DayDivider(ts: row.ts) }
+                        switch row {
+                        case let .item(item):
+                            itemView(item, followers: toolFollowers)
+                        case let .activity(id, run):
+                            let open = runsStartExpanded || expandedRuns.contains(id)
+                            ActivityRunRow(summary: ChatRows.summary(run), open: open) {
+                                if expandedRuns.contains(id) {
+                                    expandedRuns.remove(id)
+                                } else {
+                                    expandedRuns.insert(id)
+                                }
+                            }
+                            if open { ForEach(run) { itemView($0, followers: toolFollowers) } }
+                        }
                     }
                     if isWorking {
                         WorkingRow(session: session, since: chat.lastPromptTS, liveOutput: liveOutput)
@@ -142,8 +169,17 @@ struct ChatView: View {
             .environment(\.openURL, model.chatOpenURL)
             .accessibilityIdentifier("chat-content")
 
+            if let ask = overlayAsk {
+                AskOverlay(
+                    questions: ask.questions,
+                    onSubmit: { model.answerAsk(ask.questions, answers: $0, for: session) },
+                    onCancel: { model.cancelAsk(session) })
+                    .id(ask.id)   // a new question starts a fresh draft
+            }
+            BackgroundStrip(session: session)
             if session.backend.isACP { AcpTabStrip(session: session) }
-            ChatComposer(session: session, isWorking: session.status == .busy, onSend: jumpToBottom)
+            ChatComposer(session: session, isWorking: session.status == .busy,
+                         overlayAskOpen: overlayAsk != nil, onSend: jumpToBottom)
         }
         .paneBackground(Theme.contentBackground)
     }
@@ -294,15 +330,17 @@ private struct ChatItemView: View, Equatable {
         case let .reply(_, text, ts):
             ReplyView(text: text, ts: ts, session: session)
                 .contextMenu { CopyButton(text: text) }
-        case let .ask(_, questions, _, open):
-            if open {
+        case let .ask(_, questions, _, open, answers):
+            if open, AskDraft.usesOverlay(questions) {
+                AskPendingRow(count: questions.count)
+            } else if open {
                 AskCard(questions: questions) { model.answerAsk(questions, answers: $0, for: session) }
             } else {
-                AskSummary(questions: questions)
+                AskSummary(questions: questions, answers: answers)
             }
         case let .needs(_, text, _, open):
             if open { NeedsCard(text: text, session: session) } else { EmptyView() }
-        case let .notice(_, text, ts):
+        case let .notice(_, text, ts), let .hook(_, text, ts):
             NoticeLine(text: text, ts: ts)
                 .contextMenu { CopyButton(text: text) }
         case let .tool(_, tool, _):
@@ -559,6 +597,36 @@ struct CappedWidth: Layout {
     }
 }
 
+/// "3 tool calls · 1 failed" — a folded run of activity (Show tool calls off). Click opens it
+/// inline; the Activity panel has them all.
+private struct ActivityRunRow: View {
+    let summary: String
+    let open: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                Image(systemName: "wrench.and.screwdriver").font(.system(size: 11))
+                Text(summary).font(.system(size: 12))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Theme.secondaryText)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Capsule().fill(Theme.chipBackground))
+            .fixedSize()
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, 34)
+        .help(open ? "Hide these calls" : "Show these calls")
+        .accessibilityIdentifier("chat-activity-run")
+    }
+}
+
 /// A harness notice (a background task ended): plain muted text, not a bubble — nobody in
 /// the conversation said it.
 private struct NoticeLine: View {
@@ -645,6 +713,7 @@ struct ReplyView: View {
     }
 
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.chatControlsRevealed) private var controlsRevealed
     @State private var hovering = false
     @State private var copied = false
 
@@ -661,7 +730,7 @@ struct ReplyView: View {
                     Text(ChatTime.short(ts)).font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
                         .help(ChatTime.full(ts))
                     CopyControl(label: "Copy message", copied: $copied) { ChatClipboard.copy(text) }
-                        .revealed(when: hovering || copied)
+                        .revealed(when: hovering || copied || controlsRevealed)
                     Button {
                         openWindow(id: ExpandedMessage.windowID,
                                    value: ExpandedMessage(text: text, cwd: cwd, title: windowTitle))
@@ -672,7 +741,7 @@ struct ReplyView: View {
                     .buttonStyle(.plain)
                     .help("Expand — open this message in its own window")
                     .accessibilityIdentifier("message-expand")
-                    .revealed(when: hovering || copied)
+                    .revealed(when: hovering || copied || controlsRevealed)
                 }
                 .frame(height: 18)
                 ChatMarkdownView(text: text, cwd: cwd, mentions: mentions)
@@ -774,7 +843,6 @@ struct PulseDot: View {
 /// as the next prompt, and that prompt closes the card. Shared with the group window, which
 /// shows a member's question with this same card.
 struct AskCard: View {
-    @Environment(\.accentStyle) private var accentStyle
     let questions: [AskQuestion]
     /// The answers, one per question (multi-select joined with ", ").
     let onSubmit: ([String]) -> Void
@@ -782,19 +850,25 @@ struct AskCard: View {
     /// name row, which already has the avatar column.
     var leading: CGFloat = 34
 
-    @State private var picks: [Set<Int>] = []
-    @State private var other: [String] = []
+    @State private var draft: AskDraft
+
+    init(questions: [AskQuestion], onSubmit: @escaping ([String]) -> Void, leading: CGFloat = 34) {
+        self.questions = questions
+        self.onSubmit = onSubmit
+        self.leading = leading
+        _draft = State(initialValue: AskDraft(questions: questions))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             CardHeader(title: questions.count > 1 ? "\(questions.count) questions" : "Question")
             VStack(alignment: .leading, spacing: 16) {
-                ForEach(questions.indices, id: \.self) { q in question(q) }
+                ForEach(questions.indices, id: \.self) { AskQuestionView(draft: $draft, index: $0) }
                 HStack {
                     Spacer()
-                    Button("Submit answers") { submit() }
+                    Button("Submit answers") { onSubmit(draft.answers) }
                         .buttonStyle(.accentProminent)
-                        .disabled(!complete)
+                        .disabled(!draft.isComplete)
                         .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityIdentifier("ask-submit")
                 }
@@ -805,17 +879,20 @@ struct AskCard: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.bubbleBorder))
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .padding(.leading, leading)
-        .onAppear {
-            if picks.count != questions.count {
-                picks = Array(repeating: [], count: questions.count)
-                other = Array(repeating: "", count: questions.count)
-            }
-        }
         .accessibilityIdentifier("ask-card")
     }
+}
 
-    @ViewBuilder private func question(_ q: Int) -> some View {
-        let question = questions[q]
+/// One question of an `AskCard`: header chip, text, its options and the Other field, all
+/// reading and writing the shared `AskDraft` so the card and the overlay stay in step.
+struct AskQuestionView: View {
+    @Environment(\.accentStyle) private var accentStyle
+    @Binding var draft: AskDraft
+    let index: Int
+
+    var body: some View {
+        let q = index
+        let question = draft.questions[q]
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 if !question.header.isEmpty {
@@ -840,15 +917,16 @@ struct AskCard: View {
             ForEach(question.options.indices, id: \.self) { o in
                 option(q, o, question.options[o], multi: question.multiSelect)
             }
-            TextField("Other — type your own answer", text: binding(q))
+            TextField("Other — type your own answer",
+                      text: Binding(get: { draft.otherText(q) }, set: { draft.setOther(q, $0) }))
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 13))
         }
     }
 
     private func option(_ q: Int, _ o: Int, _ option: AskOption, multi: Bool) -> some View {
-        let selected = q < picks.count && picks[q].contains(o)
-        return Button { toggle(q, o, multi: multi) } label: {
+        let selected = draft.isPicked(q, o)
+        return Button { draft.toggle(q, o) } label: {
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: multi ? (selected ? "checkmark.square.fill" : "square")
                                         : (selected ? "largecircle.fill.circle" : "circle"))
@@ -878,38 +956,21 @@ struct AskCard: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func binding(_ q: Int) -> Binding<String> {
-        Binding(get: { q < other.count ? other[q] : "" },
-                set: { value in
-                    guard q < other.count else { return }
-                    other[q] = value
-                    if !value.isEmpty, !questions[q].multiSelect { picks[q].removeAll() }
-                })
-    }
+/// The inline place of a question the overlay is asking: one line, not a second form.
+private struct AskPendingRow: View {
+    let count: Int
 
-    private func toggle(_ q: Int, _ o: Int, multi: Bool) {
-        guard q < picks.count else { return }
-        if multi {
-            if picks[q].contains(o) { picks[q].remove(o) } else { picks[q].insert(o) }
-        } else {
-            picks[q] = [o]
-            other[q] = ""
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Theme.attention).frame(width: 6, height: 6)
+            Text("\(count) questions — answering above the composer")
+                .foregroundStyle(Theme.secondaryText)
         }
-    }
-
-    private func answer(_ q: Int) -> String {
-        guard q < picks.count else { return "" }
-        var labels = picks[q].sorted().map { questions[q].options[$0].label }
-        let typed = other[q].trimmingCharacters(in: .whitespacesAndNewlines)
-        if !typed.isEmpty { labels.append(typed) }
-        return labels.joined(separator: ", ")
-    }
-
-    private var complete: Bool { questions.indices.allSatisfy { !answer($0).isEmpty } }
-
-    private func submit() {
-        onSubmit(questions.indices.map(answer))
+        .font(.system(size: 11.5))
+        .padding(.leading, 34)
+        .accessibilityIdentifier("ask-pending")
     }
 }
 
@@ -918,6 +979,7 @@ struct AskCard: View {
 /// the question.
 struct AskSummary: View {
     let questions: [AskQuestion]
+    var answers: [String]? = nil
     var leading: CGFloat = 34
 
     var body: some View {
@@ -946,6 +1008,13 @@ struct AskSummary: View {
                     }
                     if let detail = q.detail, !detail.isEmpty {
                         Text(detail)
+                            .foregroundStyle(Theme.secondaryText)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    // The recorded answer (a ledger `.answered`), when the card was answered here.
+                    if let answers, answers.count == questions.count {
+                        Text("→ " + (answers[i].isEmpty ? "(no answer)" : answers[i]))
                             .foregroundStyle(Theme.secondaryText)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1015,6 +1084,8 @@ struct ChatComposer: View {
     @EnvironmentObject var model: AppModel
     let session: AgentSession
     let isWorking: Bool
+    /// A question overlay is up: Return must not send under it (⌘Return belongs to the overlay).
+    var overlayAskOpen = false
     /// Called after a send — the chat scrolls to the bottom to show it.
     var onSend: () -> Void = {}
     /// Probe only: the composer starts with this text (e.g. "/" to open the command menu).
@@ -1111,6 +1182,7 @@ struct ChatComposer: View {
                     .onKeyPress(.return, phases: .down) { press in
                         if menuRowCount > 0 { acceptMenu(); return .handled }
                         if fileMenuLoading { return .handled }
+                        if overlayAskOpen, press.modifiers.contains(.command) { return .handled }
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
                         send()
                         return .handled

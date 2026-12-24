@@ -27,6 +27,7 @@ struct RootView: View {
         switch pane {
         case .sidebar: SidebarView().frame(width: model.sidebarCollapsed ? 56 : 232)
         case .detail: DetailView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .activity: ActivityPanel()
         case .footprint: TouchedReposPanel()
         }
     }
@@ -44,7 +45,7 @@ struct RootView: View {
             Button { model.showTouchedReposPanel.toggle() } label: { Image(systemName: icon) }
                 .help("\(model.showTouchedReposPanel ? "Hide" : "Show") Footprint (\(Shortcuts.toggleRepos))")
                 .accessibilityIdentifier("toggle-repos")
-        case .detail:
+        case .detail, .activity:
             EmptyView()   // never an end toggle
         }
     }
@@ -54,7 +55,11 @@ struct RootView: View {
             // Header is the real window titlebar (full width, on top); the panes sit below it
             // (HHHH / LRRR, or RRRL with the sidebar on the right).
             HStack(spacing: 0) {
-                let panes = model.windowLayout.panes(footprint: model.showTouchedReposPanel)
+                // Activity renders for a tab only.
+                let panes = model.windowLayout.panes(
+                    footprint: model.showTouchedReposPanel,
+                    activity: model.showActivityPanel && model.selectedGroup == nil
+                        && model.sessions.selectedSession != nil)
                 ForEach(Array(panes.enumerated()), id: \.element) { index, pane in
                     if index > 0 { FadingTopDivider() }
                     paneView(pane)
@@ -99,6 +104,14 @@ struct RootView: View {
                     }
                     .help("Appearance: \(model.themeMode.rawValue) (\(Shortcuts.cycleAppearance))")
                     .accessibilityIdentifier("toggle-theme")
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { model.showActivityPanel.toggle() } label: {
+                        Image(systemName: "list.bullet.rectangle")
+                    }
+                    .disabled(model.selectedGroup != nil) // the panel renders for a tab only
+                    .help("\(model.showActivityPanel ? "Hide" : "Show") Activity (\(Shortcuts.toggleActivity))")
+                    .accessibilityIdentifier("toggle-activity")
                 }
                 ToolbarItem(placement: .primaryAction) {
                     paneToggle(model.windowLayout.trailingToggle)
